@@ -924,7 +924,8 @@ def build_content(m, st, text_width, compact=False):
             if len(set(names)) == 1:
                 name_txt = f"{len(gpus)}x {names[0]}"
             else:
-                name_txt = " · ".join(f"GPU {i}: {g['name']}" for i, g in enumerate(gpus))
+                # mixed models: each GPU gets its own labelled block below
+                name_txt = f"{len(gpus)} GPUs"
             add_row(out, "Grafikkarten", plain_tokens(name_txt, C_VALUE), text_width)
             total_mem = sum(g["mem_total"] for g in gpus if g.get("mem_total"))
             if total_mem:
@@ -946,9 +947,15 @@ def build_content(m, st, text_width, compact=False):
     blank()
 
     if multi:
-        # one combined utilization/VRAM/temperature line per GPU keeps the view clear
+        # one combined utilization/VRAM/temperature line per GPU keeps the view clear;
+        # with mixed models every GPU additionally gets a line with its model name
+        same_model = len({g["name"] for g in gpus}) == 1
         for i, gpu in enumerate(gpus):
-            add_row(out, f"GPU {i}", gpu_multi_tokens(gpu, text_width), text_width)
+            if same_model:
+                add_row(out, f"GPU {i}", gpu_multi_tokens(gpu, text_width), text_width)
+            else:
+                add_row(out, f"GPU {i}", plain_tokens(gpu["name"], C_VALUE), text_width)
+                add_row(out, "", gpu_multi_tokens(gpu, text_width), text_width)
     elif gpus:
         gpu = gpus[0]
         if gpu["util"] is not None:
@@ -1380,8 +1387,11 @@ class Dashboard:
             pass
 
 
-def mock_demo_view(rows=30, cols=100):
-    """Demo frame for a system with two NVIDIA GPUs and network traffic (docs/screenshots)."""
+def mock_demo_view(rows=30, cols=100, mixed=False):
+    """Demo frame for a system with two NVIDIA GPUs and network traffic (docs/screenshots).
+
+    mixed=False: two identical cards; mixed=True: mixed models (RTX 4000 + P620).
+    """
     hostname = "gpu-workstation"
     static = {
         "model": "Intel(R) Xeon(R) E-2274G CPU @ 4.00GHz",
@@ -1394,18 +1404,27 @@ def mock_demo_view(rows=30, cols=100):
         "ram_modules": {"count": 4, "total_mb": 4 * 16 * 1024, "speeds": [2666], "types": ["DDR4"]},
         "mem_total_gib": 62.7,
     }
+    if mixed:
+        gpus = [
+            {"name": "NVIDIA Quadro RTX 4000", "util": 31.2, "mem_used": 3277.0,
+             "mem_total": 8192.0, "temp": 47.0, "driver": "620.73.04"},
+            {"name": "NVIDIA Quadro P620", "util": 4.0, "mem_used": 307.0,
+             "mem_total": 2048.0, "temp": 35.0, "driver": "620.73.04"},
+        ]
+    else:
+        gpus = [
+            {"name": "NVIDIA RTX A5000", "util": 47.2, "mem_used": 5120.0,
+             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04"},
+            {"name": "NVIDIA RTX A5000", "util": 8.6, "mem_used": 1536.0,
+             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04"},
+        ]
     m = {
         "cpu_pct": 23.4,
         "time": "Fr 25.12.2026 13:17:02 UTC",
         "ram_total": 62.7,
         "ram_used": 12.4,
         "ram_pct": 19.8,
-        "gpus": [
-            {"name": "NVIDIA RTX A5000", "util": 47.2, "mem_used": 5120.0,
-             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04"},
-            {"name": "NVIDIA RTX A5000", "util": 8.6, "mem_used": 1536.0,
-             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04"},
-        ],
+        "gpus": gpus,
         "cpu_temps": [
             ("Package id 0", 39.0), ("Core 0", 36.0), ("Core 1", 39.0),
             ("Core 2", 38.0), ("Core 3", 41.0),
@@ -1418,13 +1437,19 @@ def mock_demo_view(rows=30, cols=100):
 
 
 def main():
-    if "--mock" in sys.argv:
+    mock_kind = None
+    for arg in sys.argv:
+        if arg == "--mock":
+            mock_kind = "same"
+        elif arg == "--mock=mixed":
+            mock_kind = "mixed"
+    if mock_kind:
         rows, cols = 30, 100
         for arg in sys.argv:
             m_size = re.match(r"--size=(\d+)x(\d+)$", arg)
             if m_size:
                 cols, rows = int(m_size.group(1)), int(m_size.group(2))
-        view = mock_demo_view(rows, cols)
+        view = mock_demo_view(rows, cols, mixed=(mock_kind == "mixed"))
         sys.stdout.buffer.write((view["full"] + "\x1b[0m\x1b[?25h").encode("utf-8"))
         sys.stdout.buffer.flush()
         return 0

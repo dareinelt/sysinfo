@@ -80,11 +80,17 @@ Ablauf:
 
 ### Multi-GPU
 
-Auf Systemen mit mehreren NVIDIA-Grafikkarten werden alle GPUs über `nvidia-smi` erfasst. Die Kopfzeile zeigt die Anzahl und das Modell (bzw. bei unterschiedlichen Modellen jede GPU einzeln mit Index) sowie das gesamte VRAM; darunter erhält jede GPU eine eigene Zeile `GPU 0`, `GPU 1`, … mit Auslastung, VRAM und Temperatur. Die separate Zeile `GPU-Temperatur` entfällt in diesem Fall, da die Temperatur je GPU in der jeweiligen Zeile erscheint.
+Auf Systemen mit mehreren NVIDIA-Grafikkarten werden alle GPUs über `nvidia-smi` erfasst. Die Kopfzeile zeigt die Anzahl und das Modell sowie das gesamte VRAM; darunter erhält jede GPU einen eigenen Eintrag `GPU 0`, `GPU 1`, … mit Auslastung, VRAM und Temperatur. Die separate Zeile `GPU-Temperatur` entfällt in diesem Fall, da die Temperatur je GPU in der jeweiligen Zeile erscheint.
 
-Das folgende Beispiel zeigt die Ausgabe für zwei NVIDIA RTX A5000, erzeugt mit den Mock-Daten des Dashboards (`prelogin-dashboard.py --mock --size=100x30`):
+**Gleiche Modelle:** Die Kopfzeile fasst identische Karten zusammen (z. B. `2x NVIDIA RTX A5000`), jede GPU erhält eine kompakte Zeile mit Auslastung, VRAM und Temperatur.
 
-![Infokasten mit zwei NVIDIA-GPUs (Mock-Daten)](docs/screenshot-multi-gpu.png)
+![Infokasten mit zwei gleichen NVIDIA-GPUs (Mock-Daten)](docs/screenshot-multi-gpu.png)
+
+**Mischbestückung:** Bei unterschiedlichen Modellen (z. B. NVIDIA Quadro RTX 4000 und Quadro P620) zeigt die Kopfzeile `2 GPUs` und das gesamte VRAM; jede GPU erhält einen eigenen Block mit Modellname und darunter Auslastung, VRAM und Temperatur. So ist eindeutig, welche Werte zu welcher Karte gehören.
+
+![Infokasten mit gemischten NVIDIA-GPUs: Quadro RTX 4000 und Quadro P620 (Mock-Daten)](docs/screenshot-multi-gpu-mixed.png)
+
+Beide Beispiele wurden mit den Mock-Daten des Dashboards erzeugt (`prelogin-dashboard.py --mock --size=100x30` bzw. `--mock=mixed --size=100x30`).
 
 ### Deaktivieren / Entfernen
 
