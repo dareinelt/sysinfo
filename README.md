@@ -91,6 +91,8 @@ Das Skript installiert:
 - `/etc/systemd/system/prelogin-dashboard.service` – systemd-Service
 - `/etc/systemd/system/getty@tty1.service.d/prelogin.conf` – Drop-in für `getty@tty1` (u. a. `--issue-file=/dev/null`, `TTYVTDisallocate=no`, `TTYVHangup=no`)
 
+Erweiterungen anderer Installer (eigene Drop-ins, Wrapper-Skripte, angepasste Unit) bleiben bei einem Update unangetastet, siehe [Erweiterungen anderer Installer](#erweiterungen-anderer-installer).
+
 Ablauf:
 
 - Nach Abschluss des Bootvorgangs übernimmt das Dashboard `tty1`, zeichnet den Kasten und setzt die Anmeldeaufforderung auf die reservierte Zeile. Der echte `agetty`/`login`-Prozess bleibt aktiv und liest Benutzername/Passwort.
@@ -98,6 +100,17 @@ Ablauf:
 - Während einer angemeldeten Sitzung zeichnet das Dashboard nicht; nach dem Logout erscheint es erneut.
 - Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU bzw. Grafikkarten mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD inkl. SMART-Status, Netzwerk, nach einer Leerzeile die Systemlaufzeit z. B. `Laufzeit 5 Tage · 7 Std. · 23 Min.`), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
 - Statuszeile im Kasten: `Stand <Wochentag> <Datum> <Uhrzeit> <Zeitzone> · Aktualisierung alle 1 s`, z. B. `Stand Fr 25.12.2026 13:15:26 UTC · Aktualisierung alle 1 s` (Zeitzone des Systems, z. B. `UTC`, `CET`/`CEST`).
+
+### Erweiterungen anderer Installer
+
+Weitere Installer können den Infokasten um eigene Hinweise ergänzen, ohne die Dateien von sysinfo zu verändern – zum Beispiel über ein systemd-Drop-in in `/etc/systemd/system/prelogin-dashboard.service.d/`, das `ExecStart` auf ein Wrapper-Skript umlenkt. Das Wrapper-Skript lädt `/usr/local/bin/prelogin-dashboard.py` und ergänzt die Darstellung rein additiv (so fügt SpeechAssist einen roten Warnkasten unterhalb des Infokastens hinzu).
+
+Ein Update durch `sysinfo.sh` lässt solche Erweiterungen unangetastet:
+
+- `/etc/systemd/system/prelogin-dashboard.service.d/` und Wrapper-Skripte werden weder verändert noch entfernt; vorhandene Drop-ins werden im Installationsprotokoll aufgeführt.
+- Die Unit `/etc/systemd/system/prelogin-dashboard.service` wird nur angelegt, wenn sie fehlt. Entspricht eine bestehende Unit dem ausgelieferten Standard, bleibt sie unverändert; weicht sie ab (Anpassung eines anderen Installers), wird sie nicht überschrieben.
+- Nach dem Neustart des Dienstes vermerkt das Protokoll, wenn ein anderer `ExecStart` (z. B. ein Wrapper) aktiv ist.
+- Das Dashboard hält die Schnittstelle `build_content()` / `build_view()` stabil (Rückgabe `{"box": …, "full": …}` samt Cursor-Positionen für Trennlinie und Anmeldeaufforderung), damit Wrapper auch nach Updates funktionieren.
 
 ### Multi-GPU
 
@@ -138,6 +151,8 @@ sudo rmdir --ignore-fail-on-non-empty /etc/systemd/system/getty@tty1.service.d
 sudo systemctl daemon-reload
 sudo systemctl restart getty@tty1.service
 ```
+
+> Erweiterungen anderer Installer – z. B. `/etc/systemd/system/prelogin-dashboard.service.d/speechassist.conf` und `/usr/local/bin/speechassist-prelogin-dashboard.py` – gehören nicht zu sysinfo und werden hier nicht entfernt; bitte separat deinstallieren.
 
 ## Firmware-Hinweise
 

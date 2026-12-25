@@ -848,6 +848,12 @@ standard Ubuntu agetty + /bin/login stack:
   is never disturbed,
 * while a logged-in session is active on tty1 the dashboard stays completely
   out of the way and repaints itself after logout.
+
+Other tools can extend the dashboard without modifying this file: they start a
+wrapper via a systemd drop-in that loads this module and post-processes
+build_content()/build_view(). The signatures of these two functions and the
+returned mapping ({"box": ..., "full": ...} with cursor positioning) are
+therefore kept stable across updates.
 """
 
 import datetime
@@ -1858,6 +1864,7 @@ def cpu_socket_temp_tokens(idx, grp):
 
 
 def build_content(m, st, text_width, compact=False):
+    """Return the dashboard rows as styled token lists (extension API, stable)."""
     out = []
 
     def blank():
@@ -2049,6 +2056,10 @@ def build_view(m, st, rows, cols, full=False, boot=False):
         rows-2 : horizontal separator line
         rows-1 : login prompt ("<host> login: ")
         rows   : password prompt line after the username was entered
+
+    Returns {"box": cursor-addressed dashboard frame, "full": complete screen
+    paint (or None)}. Wrappers of other installers rely on this shape and on
+    the separator/prompt cursor positions, so keep it stable.
     """
     region_h = max(6, rows - 3)
     if cols >= 64:
@@ -2515,8 +2526,13 @@ PRELOGIN_DASHBOARD_EOF
 chmod 0755 "$DASHBOARD_BIN"
 python3 -m py_compile "$DASHBOARD_BIN"
 
-info "systemd-Unit wird installiert: ${DASHBOARD_UNIT}"
-cat > "$DASHBOARD_UNIT" <<'UNIT_EOF'
+install_dashboard_unit() {
+  # Die Unit wird nur geschrieben, wenn sie fehlt. Eine bestehende Unit, die
+  # von anderen Installern angepasst wurde, bleibt unveraendert; Drop-ins unter
+  # ${DASHBOARD_UNIT}.d werden generell nicht veraendert oder entfernt.
+  local tmp dropins
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'UNIT_EOF'
 [Unit]
 Description=Live system dashboard on tty1 (pre-login)
 Documentation=man:agetty(8) man:systemd-getty-generator(8)
@@ -2534,7 +2550,23 @@ RestartSec=1
 [Install]
 WantedBy=multi-user.target
 UNIT_EOF
-chmod 0644 "$DASHBOARD_UNIT"
+  if [[ ! -e "$DASHBOARD_UNIT" ]]; then
+    install -D -m 0644 "$tmp" "$DASHBOARD_UNIT"
+    ok "systemd-Unit installiert: ${DASHBOARD_UNIT}"
+  elif cmp -s "$tmp" "$DASHBOARD_UNIT"; then
+    ok "systemd-Unit unveraendert: ${DASHBOARD_UNIT}"
+  else
+    info "Bestehende systemd-Unit weicht vom Standard ab - bleibt unveraendert: ${DASHBOARD_UNIT}"
+  fi
+  rm -f "$tmp"
+  if [[ -d "${DASHBOARD_UNIT}.d" ]] && compgen -G "${DASHBOARD_UNIT}.d/*.conf" >/dev/null 2>&1; then
+    dropins="$(ls -1 "${DASHBOARD_UNIT}.d"/*.conf 2>/dev/null | xargs -r -n1 basename | paste -sd', ' -)"
+    info "Drop-ins anderer Installer bleiben erhalten: ${dropins}"
+  fi
+}
+
+info "systemd-Unit wird installiert: ${DASHBOARD_UNIT}"
+install_dashboard_unit
 
 info "agetty-Drop-in wird installiert: ${GETTY_DROPIN}"
 install -d -m 0755 "$GETTY_DROPIN_DIR"
@@ -2562,6 +2594,10 @@ systemctl restart prelogin-dashboard.service
 sleep 2
 if systemctl is-active --quiet prelogin-dashboard.service; then
   ok "Infokasten ist aktiv auf tty1 (vor dem Login)."
+  EFFECTIVE_EXEC="$(systemctl show prelogin-dashboard.service -p ExecStart --value 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n1 || true)"
+  if [[ -n "$EFFECTIVE_EXEC" && "$EFFECTIVE_EXEC" != "$DASHBOARD_BIN" ]]; then
+    info "Dashboard wird mit Erweiterung eines anderen Installers gestartet: ${EFFECTIVE_EXEC}"
+  fi
 else
   warn "prelogin-dashboard.service ist nicht aktiv - bitte 'systemctl status prelogin-dashboard.service' pruefen."
 fi
