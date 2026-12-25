@@ -26,7 +26,7 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - Fehler bei LVFS/keinen Geräten werden abgefangen und geloggt, ohne den Lauf abzubrechen
 4. **Infokasten vor dem Login (tty1)**
    - Live-Dashboard oberhalb des echten `agetty`/`login`-Prompts, Aktualisierung jede Sekunde
-   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + VRAM, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur, freier SSD-Speicher, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
+   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + PCIe-Link (z. B. `PCIe 3.0 x16`) + VRAM, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur, freier SSD-Speicher, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
    - RAM-Module werden über `dmidecode` ermittelt (Anzahl, Kapazität, DDR-Typ, konfigurierte Geschwindigkeit z. B. 2133/2666/2933/3200 MT/s); ohne `dmidecode` wird die nutzbare Gesamtmenge angezeigt
    - **Multi-GPU**: alle NVIDIA-GPUs werden erkannt und einzeln dargestellt (siehe Abschnitt [Multi-GPU](#multi-gpu))
    - **Netzwerk**: nur physische Interfaces werden berücksichtigt (Schnittstelle der Default-Route; virtuelle Interfaces wie `lo`, Bridges, Bonds, `veth`, `tun` werden ignoriert); die Traffic-Raten werden relativ zur Link-Geschwindigkeit grün (< 60 %), gelb (60–85 %) oder rot (≥ 85 %) eingefärbt, bei 0 B/s blau
@@ -80,13 +80,15 @@ Ablauf:
 
 ### Multi-GPU
 
-Auf Systemen mit mehreren NVIDIA-Grafikkarten werden alle GPUs über `nvidia-smi` erfasst. Die Kopfzeile zeigt die Anzahl und das Modell sowie das gesamte VRAM; darunter erhält jede GPU einen eigenen Eintrag `GPU 0`, `GPU 1`, … mit Auslastung, VRAM und Temperatur. Die separate Zeile `GPU-Temperatur` entfällt in diesem Fall, da die Temperatur je GPU in der jeweiligen Zeile erscheint.
+Auf Systemen mit mehreren NVIDIA-Grafikkarten werden alle GPUs über `nvidia-smi` erfasst. Die Kopfzeile zeigt die Anzahl und das Modell sowie das gesamte VRAM; darunter erhält jede GPU einen eigenen Eintrag `GPU 0`, `GPU 1`, … mit Auslastung, VRAM, PCIe-Link und Temperatur. Die separate Zeile `GPU-Temperatur` entfällt in diesem Fall, da die Temperatur je GPU in der jeweiligen Zeile erscheint.
 
-**Gleiche Modelle:** Die Kopfzeile fasst identische Karten zusammen (z. B. `2x NVIDIA RTX A5000`), jede GPU erhält eine kompakte Zeile mit Auslastung, VRAM und Temperatur.
+Der PCIe-Link wird je GPU als maximal mögliche Anbindung angezeigt (z. B. `PCIe 3.0 x16`, `PCIe 4.0 x8`), ermittelt aus `nvidia-smi` (`pcie.link.gen.max`/`pcie.link.width.max`) mit Fallback auf `/sys/bus/pci/devices/<bus>/max_link_speed` bzw. `max_link_width`. Bei einer einzelnen GPU steht der Link in der Treiberzeile (`Treiber … · CUDA … · PCIe … · … GiB VRAM`).
+
+**Gleiche Modelle:** Die Kopfzeile fasst identische Karten zusammen (z. B. `2x NVIDIA RTX A5000`), jede GPU erhält eine kompakte Zeile mit Auslastung, VRAM, PCIe-Link und Temperatur.
 
 ![Infokasten mit zwei gleichen NVIDIA-GPUs (Mock-Daten)](docs/screenshot-multi-gpu.png)
 
-**Mischbestückung:** Bei unterschiedlichen Modellen (z. B. NVIDIA Quadro RTX 4000 und Quadro P620) zeigt die Kopfzeile `2 GPUs` und das gesamte VRAM; jede GPU erhält einen eigenen Block mit Modellname und darunter Auslastung, VRAM und Temperatur. So ist eindeutig, welche Werte zu welcher Karte gehören.
+**Mischbestückung:** Bei unterschiedlichen Modellen (z. B. NVIDIA Quadro RTX 4000 und Quadro P620) zeigt die Kopfzeile `2 GPUs` und das gesamte VRAM; jede GPU erhält einen eigenen Block mit Modellname und darunter Auslastung, VRAM, PCIe-Link und Temperatur. So ist eindeutig, welche Werte zu welcher Karte gehören.
 
 ![Infokasten mit gemischten NVIDIA-GPUs: Quadro RTX 4000 und Quadro P620 (Mock-Daten)](docs/screenshot-multi-gpu-mixed.png)
 

@@ -467,20 +467,64 @@ def read_mem():
     return {"ram_total": total, "ram_used": used, "ram_pct": pct}
 
 
+PCIE_GEN_BY_RATE = {
+    "2.5": 1, "5.0": 2, "8.0": 3, "16.0": 4, "32.0": 5, "64.0": 6,
+}
+
+
+def pcie_link_text(gen, width):
+    try:
+        gen = int(str(gen).strip())
+        width = int(str(width).strip())
+    except (TypeError, ValueError):
+        return None
+    if gen <= 0 or width <= 0:
+        return None
+    return f"PCIe {gen}.0 x{width}"
+
+
+def read_pcie_link_from_sysfs(bus_id):
+    """Maximum PCIe link from sysfs, used when nvidia-smi does not report it."""
+    if not bus_id:
+        return None
+    dev_name = bus_id.strip()
+    if re.match(r"^[0-9A-Fa-f]{8}:", dev_name):
+        dev_name = dev_name[4:]
+    path = f"/sys/bus/pci/devices/{dev_name}"
+    try:
+        with open(f"{path}/max_link_speed", "r", encoding="ascii") as f:
+            speed = f.read().strip()
+        with open(f"{path}/max_link_width", "r", encoding="ascii") as f:
+            width = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    match = re.match(r"([0-9.]+)\s*GT/s", speed)
+    gen = PCIE_GEN_BY_RATE.get(match.group(1)) if match else None
+    if gen and width > 0:
+        return f"PCIe {gen}.0 x{width}"
+    return None
+
+
 def read_gpus():
     """Query all NVIDIA GPUs (one entry per line of nvidia-smi output)."""
     env = dict(os.environ)
     env["LC_ALL"] = "C"
-    try:
-        res = subprocess.run(
-            ["nvidia-smi",
-             "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=3, env=env)
-    except Exception:
-        return []
-    if res.returncode != 0:
-        return []
+
+    def query(fields):
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3, env=env)
+        except Exception:
+            return []
+        if res.returncode != 0:
+            return []
+        return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+    base = "name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version"
+    lines = query(base + ",pci.bus_id,pcie.link.gen.max,pcie.link.width.max")
+    if not lines or any(len(ln.split(",")) < 9 for ln in lines):
+        lines = query(base)
 
     def num(s):
         try:
@@ -489,16 +533,20 @@ def read_gpus():
             return None
 
     gpus = []
-    for line in res.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in lines:
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 6:
             continue
         name = parts[0]
         if not name.upper().startswith("NVIDIA"):
             name = "NVIDIA " + name
+        pcie = None
+        bus_id = ""
+        if len(parts) >= 9:
+            bus_id = parts[6]
+            pcie = pcie_link_text(parts[7], parts[8])
+        if not pcie:
+            pcie = read_pcie_link_from_sysfs(bus_id)
         gpus.append({
             "name": name,
             "util": num(parts[1]),
@@ -506,6 +554,7 @@ def read_gpus():
             "mem_total": num(parts[3]),
             "temp": num(parts[4]),
             "driver": parts[5],
+            "pcie": pcie,
         })
     return gpus
 
@@ -861,12 +910,13 @@ class Collector:
 # --------------------------------------------------------------------------
 
 def gpu_multi_tokens(gpu, text_width):
-    """Compact per-GPU line for multi-GPU systems: utilization, VRAM, temperature."""
+    """Compact per-GPU line for multi-GPU systems: utilization, VRAM, PCIe link, temperature."""
     val_width = max(10, text_width - LABEL_W)
     util = gpu.get("util")
     mem_used = gpu.get("mem_used")
     mem_total = gpu.get("mem_total")
     temp = gpu.get("temp")
+    pcie_txt = gpu.get("pcie")
 
     util_txt = f"{de(util)} %" if util is not None else "n/a"
     if mem_used is not None and mem_total:
@@ -878,7 +928,10 @@ def gpu_multi_tokens(gpu, text_width):
     temp_txt = f"{temp:.0f} °C" if temp is not None else "n/a"
 
     fixed = 13 + len(util_txt) + len(vram_txt) + len(temp_txt)
-    bars_avail = max(8, val_width - fixed)
+    if pcie_txt:
+        fixed += len(pcie_txt) + 3
+    # each bar is rendered as "[" + cells + "]", so four extra columns are needed
+    bars_avail = max(8, val_width - fixed - 4)
     bar_u = min(22, max(4, bars_avail - 6))
     bar_v = min(8, max(3, bars_avail - bar_u))
     if bar_u + bar_v > bars_avail:
@@ -886,7 +939,7 @@ def gpu_multi_tokens(gpu, text_width):
     if bar_u + bar_v > bars_avail:
         bar_u = max(4, bars_avail - bar_v)
 
-    return [
+    tokens = [
         (make_bar(util, bar_u), ""),
         (util_txt, C_VALUE),
         ("·", C_DIM),
@@ -894,8 +947,11 @@ def gpu_multi_tokens(gpu, text_width):
         (make_bar(vram_pct, bar_v), ""),
         (vram_txt, C_VALUE),
         ("·", C_DIM),
-        (temp_txt, temp_color(temp) if temp is not None else C_DIM),
     ]
+    if pcie_txt:
+        tokens += [(pcie_txt, C_VALUE), ("·", C_DIM)]
+    tokens.append((temp_txt, temp_color(temp) if temp is not None else C_DIM))
+    return tokens
 
 
 def build_content(m, st, text_width, compact=False):
@@ -933,6 +989,8 @@ def build_content(m, st, text_width, compact=False):
         else:
             gpu = gpus[0]
             add_row(out, "Grafikkarte", plain_tokens(gpu["name"], C_VALUE), text_width)
+            if gpu.get("pcie"):
+                extra += f" · {gpu['pcie']}"
             if gpu["mem_total"]:
                 extra += f" · {de(gpu['mem_total'] / 1024.0, 1)} GiB VRAM"
         add_row(out, "", plain_tokens(extra, C_DIM), text_width)
@@ -1407,16 +1465,16 @@ def mock_demo_view(rows=30, cols=100, mixed=False):
     if mixed:
         gpus = [
             {"name": "NVIDIA Quadro RTX 4000", "util": 31.2, "mem_used": 3277.0,
-             "mem_total": 8192.0, "temp": 47.0, "driver": "620.73.04"},
+             "mem_total": 8192.0, "temp": 47.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16"},
             {"name": "NVIDIA Quadro P620", "util": 4.0, "mem_used": 307.0,
-             "mem_total": 2048.0, "temp": 35.0, "driver": "620.73.04"},
+             "mem_total": 2048.0, "temp": 35.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x8"},
         ]
     else:
         gpus = [
             {"name": "NVIDIA RTX A5000", "util": 47.2, "mem_used": 5120.0,
-             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04"},
+             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16"},
             {"name": "NVIDIA RTX A5000", "util": 8.6, "mem_used": 1536.0,
-             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04"},
+             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16"},
         ]
     m = {
         "cpu_pct": 23.4,
