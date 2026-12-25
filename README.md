@@ -26,7 +26,7 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - Fehler bei LVFS/keinen Geräten werden abgefangen und geloggt, ohne den Lauf abzubrechen
 4. **Infokasten vor dem Login (tty1)**
    - Live-Dashboard oberhalb des echten `agetty`/`login`-Prompts, Aktualisierung jede Sekunde
-   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + PCIe-Link (z. B. `PCIe 3.0 x16`) + VRAM, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur, freier SSD-Speicher, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
+   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + PCIe-Link (z. B. `PCIe 3.0 x16`) + VRAM, CPU- und RAM-Auslastung (bei Mehr-Sockel-Systemen zusätzlich je Sockel), GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur (bei Mehr-Sockel-Systemen je Sockel Paket- und maximale Kerntemperatur), freier SSD-Speicher, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
    - RAM-Module werden über `dmidecode` ermittelt (Anzahl, Kapazität, DDR-Typ, konfigurierte Geschwindigkeit z. B. 2133/2666/2933/3200 MT/s); ohne `dmidecode` wird die nutzbare Gesamtmenge angezeigt
    - **Multi-GPU**: alle NVIDIA-GPUs werden erkannt und einzeln dargestellt (siehe Abschnitt [Multi-GPU](#multi-gpu))
    - **Netzwerk**: nur physische Interfaces werden berücksichtigt (Schnittstelle der Default-Route; virtuelle Interfaces wie `lo`, Bridges, Bonds, `veth`, `tun` werden ignoriert); die Traffic-Raten werden relativ zur Link-Geschwindigkeit grün (< 60 %), gelb (60–85 %) oder rot (≥ 85 %) eingefärbt, bei 0 B/s blau
@@ -93,6 +93,18 @@ Der PCIe-Link wird je GPU als maximal mögliche Anbindung angezeigt (z. B. `PCIe
 ![Infokasten mit gemischten NVIDIA-GPUs: Quadro RTX 4000 und Quadro P620 (Mock-Daten)](docs/screenshot-multi-gpu-mixed.png)
 
 Beide Beispiele wurden mit den Mock-Daten des Dashboards erzeugt (`prelogin-dashboard.py --mock --size=100x30` bzw. `--mock=mixed --size=100x30`).
+
+### Mehr-Sockel-Systeme
+
+Bei Systemen mit mehreren CPU-Sockeln (z. B. Dual-Socket Xeon) wird die Ausgabe nach Sockeln gruppiert:
+
+- **Prozessor:** Kopfzeile `2x <CPU-Modell>` (bei unterschiedlichen CPUs `Sockel 0: … · Sockel 1: …`) und darunter `2 Sockel · <Kerne> Kerne / <Threads> Threads · <Codename>`.
+- **CPU-Auslastung:** Der Gesamtwert wird mit `gesamt` gekennzeichnet, darunter erhält jeder Sockel eine eigene Zeile `Sockel 0`, `Sockel 1` mit Balken und Prozentwert (ermittelt aus `/proc/stat` je logischer CPU, gruppiert über `/sys/devices/system/cpu/cpu*/topology/physical_package_id`).
+- **CPU-Temperatur:** Je Sockel eine Zeile `Sockel N: Paket … °C · max. Kern … °C` (aus den coretemp-hwmon-Geräten je Package). Auf Single-Socket-Systemen bleibt die bisherige Darstellung mit allen Kernwerten in einer Zeile erhalten.
+
+Das Beispiel zeigt ein Dual-Socket-System mit 2× Intel Xeon Gold 6248, erzeugt mit den Mock-Daten des Dashboards (`prelogin-dashboard.py --mock=dual --size=100x32`):
+
+![Infokasten auf einem Dual-Socket-System (Mock-Daten)](docs/screenshot-multi-socket.png)
 
 ### Deaktivieren / Entfernen
 

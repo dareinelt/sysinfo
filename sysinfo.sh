@@ -415,11 +415,54 @@ def add_bar_row(out, label, pct, value_text, text_width, bar_width):
 # --------------------------------------------------------------------------
 
 def read_cpu_stat():
+    """Return aggregate (total, idle) and per-CPU {cpu_id: (total, idle)} times."""
+    agg = None
+    per_cpu = {}
     with open("/proc/stat", "r", encoding="ascii") as f:
-        parts = f.readline().split()[1:]
-    vals = [int(x) for x in parts]
-    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-    return sum(vals), idle
+        for line in f:
+            if not line.startswith("cpu"):
+                break
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            try:
+                vals = [int(x) for x in parts[1:]]
+            except ValueError:
+                continue
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            if parts[0] == "cpu":
+                agg = (sum(vals), idle)
+            else:
+                try:
+                    per_cpu[int(parts[0][3:])] = (sum(vals), idle)
+                except ValueError:
+                    continue
+    return (agg if agg else (0, 0)), per_cpu
+
+
+def read_cpu_packages():
+    """Map CPU socket (physical package id) -> list of logical CPU numbers."""
+    packages = {}
+    base = "/sys/devices/system/cpu"
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return {}
+    for name in entries:
+        m = re.match(r"cpu(\d+)$", name)
+        if not m:
+            continue
+        cpu_id = int(m.group(1))
+        try:
+            with open(f"{base}/cpu{cpu_id}/topology/physical_package_id",
+                      "r", encoding="ascii") as f:
+                pkg = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        if pkg < 0:
+            continue
+        packages.setdefault(pkg, []).append(cpu_id)
+    return packages
 
 
 def cpu_static_info():
@@ -430,15 +473,32 @@ def cpu_static_info():
     fam_m = re.search(r"^cpu family\s*:\s*(\d+)", text, re.M)
     mod_m = re.search(r"^model\s*:\s*(\d+)", text, re.M)
     threads = len(re.findall(r"^processor\s*:", text, re.M)) or (os.cpu_count() or 1)
-    pairs = set()
+    sockets = {}
     for block in text.split("\n\n"):
         if "processor" not in block:
             continue
         mp = re.search(r"physical id\s*:\s*(\d+)", block)
         mc = re.search(r"core id\s*:\s*(\d+)", block)
+        mname = re.search(r"^model name\s*:\s*(.+)$", block, re.M)
+        pkg = mp.group(1) if mp else "0"
+        ent = sockets.setdefault(pkg, {"cores": set(), "threads": 0, "model": model})
+        ent["threads"] += 1
+        if mname:
+            ent["model"] = mname.group(1).strip()
         if mc:
-            pairs.add((mp.group(1) if mp else "0", mc.group(1)))
-    cores = len(pairs) if pairs else threads
+            ent["cores"].add(mc.group(1))
+    if not sockets:
+        sockets["0"] = {"cores": set(), "threads": threads, "model": model}
+    socket_list = []
+    for pkg in sorted(sockets, key=lambda x: int(x) if x.isdigit() else 0):
+        ent = sockets[pkg]
+        socket_list.append({
+            "id": int(pkg) if pkg.isdigit() else pkg,
+            "model": ent["model"],
+            "cores": len(ent["cores"]) if ent["cores"] else ent["threads"],
+            "threads": ent["threads"],
+        })
+    cores = sum(s["cores"] for s in socket_list)
     codename = None
     if mod_m and fam_m:
         fam, mid = int(fam_m.group(1)), int(mod_m.group(1))
@@ -448,7 +508,13 @@ def cpu_static_info():
             codename = f"Familie {fam}, Modell {mid}"
     if not codename:
         codename = os.uname().machine
-    return {"model": model, "cores": cores, "threads": threads, "codename": codename}
+    return {
+        "model": model,
+        "cores": cores,
+        "threads": threads,
+        "codename": codename,
+        "sockets": socket_list,
+    }
 
 
 def read_mem():
@@ -654,8 +720,31 @@ def net_traffic_color(bytes_per_sec, capacity_bps):
     return C_VALUE
 
 
+def read_hwmon_temp_entries(hw):
+    entries = {}
+    for label_path in glob.glob(os.path.join(hw, "temp*_label")):
+        m = re.search(r"temp(\d+)_label$", label_path)
+        if not m:
+            continue
+        idx = m.group(1)
+        try:
+            with open(label_path, "r", encoding="ascii") as f:
+                label = f.read().strip()
+            with open(os.path.join(hw, f"temp{idx}_input"), "r", encoding="ascii") as f:
+                val = int(f.read().strip()) / 1000.0
+        except (OSError, ValueError):
+            continue
+        entries[label] = val
+    return entries
+
+
 def read_cpu_temps():
-    result = []
+    """Temperature groups per CPU socket.
+
+    Returns a list of {"pkg": (label, value) or None, "cores": [(label, value), ...]}.
+    Multi-socket systems expose one coretemp hwmon device per physical package.
+    """
+    groups = []
     for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         try:
             with open(os.path.join(hw, "name"), "r", encoding="ascii") as f:
@@ -663,20 +752,9 @@ def read_cpu_temps():
                     continue
         except OSError:
             continue
-        entries = {}
-        for label_path in glob.glob(os.path.join(hw, "temp*_label")):
-            m = re.search(r"temp(\d+)_label$", label_path)
-            if not m:
-                continue
-            idx = m.group(1)
-            try:
-                with open(label_path, "r", encoding="ascii") as f:
-                    label = f.read().strip()
-                with open(os.path.join(hw, f"temp{idx}_input"), "r", encoding="ascii") as f:
-                    val = int(f.read().strip()) / 1000.0
-            except (OSError, ValueError):
-                continue
-            entries[label] = val
+        entries = read_hwmon_temp_entries(hw)
+        if not entries:
+            continue
 
         def sort_key(name):
             low = name.lower()
@@ -688,11 +766,19 @@ def read_cpu_temps():
                 return (1, num)
             return (2, num)
 
-        result = [(k, entries[k]) for k in sorted(entries, key=sort_key)]
-        if result:
-            break
+        pkg = None
+        cores = []
+        for name in sorted(entries, key=sort_key):
+            val = entries[name]
+            low = name.lower()
+            if "package" in low or "physical id" in low:
+                if pkg is None:
+                    pkg = (name, val)
+                continue
+            cores.append((name, val))
+        groups.append({"pkg": pkg, "cores": cores})
 
-    if not result:
+    if not groups:
         for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
             try:
                 with open(os.path.join(tz, "type"), "r", encoding="ascii") as f:
@@ -702,8 +788,18 @@ def read_cpu_temps():
             except (OSError, ValueError):
                 continue
             if ztype in ("x86_pkg_temp", "acpitz"):
-                result.append((ztype, val))
-    return result
+                groups.append({"pkg": (ztype, val), "cores": []})
+
+    def pkg_sort_key(grp):
+        pkg = grp.get("pkg")
+        if pkg:
+            m = re.search(r"(\d+)", pkg[0])
+            if m:
+                return int(m.group(1))
+        return 999
+
+    groups.sort(key=pkg_sort_key)
+    return groups
 
 
 def read_disk(path="/"):
@@ -840,7 +936,8 @@ def ram_info_tokens(st):
 
 class Collector:
     def __init__(self):
-        self.prev_cpu = read_cpu_stat()
+        self.prev_cpu, self.prev_per_cpu = read_cpu_stat()
+        self.cpu_packages = read_cpu_packages()
         self.static = cpu_static_info()
         self.static["hostname"] = socket.gethostname()
         self.static["prompt"] = f"{self.static['hostname']} login: "
@@ -876,7 +973,7 @@ class Collector:
         }
 
     def sample(self):
-        total, idle = read_cpu_stat()
+        (total, idle), per_cpu = read_cpu_stat()
         dt = total - self.prev_cpu[0]
         di = idle - self.prev_cpu[1]
         self.prev_cpu = (total, idle)
@@ -884,6 +981,27 @@ class Collector:
             cpu_pct = max(0.0, min(100.0, (dt - di) / dt * 100.0))
         else:
             cpu_pct = 0.0
+
+        cpu_sockets = []
+        if len(self.cpu_packages) > 1:
+            for pkg in sorted(self.cpu_packages):
+                cur_t = cur_i = prev_t = prev_i = 0
+                for cpu_id in self.cpu_packages[pkg]:
+                    if cpu_id in per_cpu:
+                        cur_t += per_cpu[cpu_id][0]
+                        cur_i += per_cpu[cpu_id][1]
+                    if cpu_id in self.prev_per_cpu:
+                        prev_t += self.prev_per_cpu[cpu_id][0]
+                        prev_i += self.prev_per_cpu[cpu_id][1]
+                sdt = cur_t - prev_t
+                sdi = cur_i - prev_i
+                if sdt > 0:
+                    pct = max(0.0, min(100.0, (sdt - sdi) / sdt * 100.0))
+                else:
+                    pct = 0.0
+                cpu_sockets.append({"id": pkg, "pct": pct})
+        self.prev_per_cpu = per_cpu
+
         now = datetime.datetime.now()
         weekday = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")[now.weekday()]
         tz = now.astimezone().tzname() or ""
@@ -896,7 +1014,7 @@ class Collector:
         stamp = f"{weekday} {now.strftime('%d.%m.%Y %H:%M:%S')}"
         if tz:
             stamp += f" {tz}"
-        m = {"cpu_pct": cpu_pct, "time": stamp}
+        m = {"cpu_pct": cpu_pct, "time": stamp, "cpu_sockets": cpu_sockets}
         m.update(read_mem())
         m["gpus"] = read_gpus()
         m["cpu_temps"] = read_cpu_temps()
@@ -954,6 +1072,41 @@ def gpu_multi_tokens(gpu, text_width):
     return tokens
 
 
+def cpu_temp_group_tokens(grp):
+    tokens = []
+    pkg = grp.get("pkg")
+    if pkg:
+        name, val = pkg
+        if "package" in name.lower():
+            tokens += [("Paket", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
+        else:
+            tokens += [(name + ":", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
+    for name, val in (grp.get("cores") or []):
+        label = name
+        m_core = re.search(r"(\d+)", name)
+        if "core" in name.lower() and m_core:
+            label = f"Kern {m_core.group(1)}"
+        if tokens:
+            tokens.append(("·", C_DIM))
+        tokens += [(label + ":", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
+    return tokens
+
+
+def cpu_socket_temp_tokens(idx, grp):
+    """Compact per-socket temperature summary for multi-socket systems."""
+    tokens = [(f"Sockel {idx}:", C_VALUE)]
+    pkg = grp.get("pkg")
+    if pkg:
+        tokens += [("Paket", C_VALUE), (f"{pkg[1]:.0f} °C", temp_color(pkg[1]))]
+    cores = grp.get("cores") or []
+    if cores:
+        max_val = max(v for _, v in cores)
+        if len(tokens) > 1:
+            tokens.append(("·", C_DIM))
+        tokens += [("max. Kern", C_VALUE), (f"{max_val:.0f} °C", temp_color(max_val))]
+    return tokens
+
+
 def build_content(m, st, text_width, compact=False):
     out = []
 
@@ -961,8 +1114,20 @@ def build_content(m, st, text_width, compact=False):
         if not compact:
             out.append("")
 
-    add_row(out, "Prozessor", plain_tokens(st["model"], C_VALUE), text_width)
-    info = f"{st['cores']} Kerne / {st['threads']} Threads · {st['codename']}"
+    sockets = st.get("sockets") or []
+    multi_socket = len(sockets) > 1
+    if multi_socket:
+        models = [s["model"] for s in sockets]
+        if len(set(models)) == 1:
+            proc_txt = f"{len(sockets)}x {models[0]}"
+        else:
+            proc_txt = " · ".join(f"Sockel {i}: {m}" for i, m in enumerate(models))
+        add_row(out, "Prozessor", plain_tokens(proc_txt, C_VALUE), text_width)
+        info = (f"{len(sockets)} Sockel · {st['cores']} Kerne / "
+                f"{st['threads']} Threads · {st['codename']}")
+    else:
+        add_row(out, "Prozessor", plain_tokens(st["model"], C_VALUE), text_width)
+        info = f"{st['cores']} Kerne / {st['threads']} Threads · {st['codename']}"
     add_row(out, "", plain_tokens(info, C_DIM), text_width)
     blank()
 
@@ -999,7 +1164,14 @@ def build_content(m, st, text_width, compact=False):
     blank()
 
     bar_width = max(10, min(24, text_width - LABEL_W - 30))
-    add_bar_row(out, "CPU-Auslastung", m["cpu_pct"], f"{de(m['cpu_pct'])} %", text_width, bar_width)
+    cpu_pct_text = f"{de(m['cpu_pct'])} %"
+    if multi_socket:
+        cpu_pct_text += " gesamt"
+    add_bar_row(out, "CPU-Auslastung", m["cpu_pct"], cpu_pct_text, text_width, bar_width)
+    cpu_sockets = m.get("cpu_sockets") or []
+    if multi_socket and len(cpu_sockets) > 1:
+        for sock in cpu_sockets:
+            add_bar_row(out, f"Sockel {sock['id']}", sock["pct"], f"{de(sock['pct'])} %", text_width, bar_width)
     ram_text = f"{de(m['ram_used'])} / {de(m['ram_total'])} GiB · {de(m['ram_pct'])} %"
     add_bar_row(out, "RAM-Auslastung", m["ram_pct"], ram_text, text_width, bar_width)
     blank()
@@ -1032,22 +1204,21 @@ def build_content(m, st, text_width, compact=False):
     blank()
 
     temps = m.get("cpu_temps") or []
-    if temps:
+    if temps and multi_socket and len(temps) > 1:
+        for i, grp in enumerate(temps):
+            label = "CPU-Temperatur" if i == 0 else ""
+            add_row(out, label, cpu_socket_temp_tokens(i, grp), text_width)
+    elif temps:
         tokens = []
-        cores = []
-        for name, val in temps:
-            low = name.lower()
-            if "package" in low:
-                tokens = [("Paket", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
-            else:
-                cores.append((name, val))
-        for name, val in cores:
-            label = name
-            m_core = re.search(r"(\d+)", name)
-            if "core" in name.lower() and m_core:
-                label = f"Kern {m_core.group(1)}"
-            tokens += [("·", C_DIM), (label + ":", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
-        add_row(out, "CPU-Temperatur", tokens, text_width)
+        for i, grp in enumerate(temps):
+            gt = cpu_temp_group_tokens(grp)
+            if i and gt:
+                tokens.append(("·", C_DIM))
+            tokens += gt
+        if tokens:
+            add_row(out, "CPU-Temperatur", tokens, text_width)
+        else:
+            add_row(out, "CPU-Temperatur", plain_tokens("nicht verfügbar", C_DIM), text_width)
     else:
         add_row(out, "CPU-Temperatur", plain_tokens("nicht verfügbar", C_DIM), text_width)
 
@@ -1445,24 +1616,30 @@ class Dashboard:
             pass
 
 
-def mock_demo_view(rows=30, cols=100, mixed=False):
-    """Demo frame for a system with two NVIDIA GPUs and network traffic (docs/screenshots).
+def mock_demo_view(rows=30, cols=100, variant="same"):
+    """Demo frames for docs/screenshots.
 
-    mixed=False: two identical cards; mixed=True: mixed models (RTX 4000 + P620).
+    variant="same"  : two identical NVIDIA GPUs
+    variant="mixed" : mixed NVIDIA GPUs (RTX 4000 + P620)
+    variant="dual"  : dual-socket Xeon system with one NVIDIA GPU
     """
     hostname = "gpu-workstation"
+    cpu_model = "Intel(R) Xeon(R) E-2274G CPU @ 4.00GHz"
     static = {
-        "model": "Intel(R) Xeon(R) E-2274G CPU @ 4.00GHz",
+        "model": cpu_model,
         "cores": 4,
         "threads": 8,
         "codename": "Coffee Lake",
+        "sockets": [{"id": 0, "model": cpu_model, "cores": 4, "threads": 8}],
         "hostname": hostname,
         "prompt": f"{hostname} login: ",
         "cuda": "12.4",
         "ram_modules": {"count": 4, "total_mb": 4 * 16 * 1024, "speeds": [2666], "types": ["DDR4"]},
         "mem_total_gib": 62.7,
     }
-    if mixed:
+    single_temp = {"pkg": ("Package id 0", 39.0),
+                   "cores": [("Core 0", 36.0), ("Core 1", 39.0), ("Core 2", 38.0), ("Core 3", 41.0)]}
+    if variant == "mixed":
         gpus = [
             {"name": "NVIDIA Quadro RTX 4000", "util": 31.2, "mem_used": 3277.0,
              "mem_total": 8192.0, "temp": 47.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16"},
@@ -1482,15 +1659,50 @@ def mock_demo_view(rows=30, cols=100, mixed=False):
         "ram_total": 62.7,
         "ram_used": 12.4,
         "ram_pct": 19.8,
+        "cpu_sockets": [],
         "gpus": gpus,
-        "cpu_temps": [
-            ("Package id 0", 39.0), ("Core 0", 36.0), ("Core 1", 39.0),
-            ("Core 2", 38.0), ("Core 3", 41.0),
-        ],
+        "cpu_temps": [single_temp],
         "disk": {"total": 1024 * (1024 ** 3), "free": 612 * (1024 ** 3)},
         "net": {"iface": "enp4s0", "speed_mbps": 2500,
                 "rx_rate": 3.4 * 1024 * 1024, "tx_rate": 0.0},
     }
+    if variant == "dual":
+        hostname = "dual-xeon-workstation"
+        cpu_model = "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz"
+        static.update({
+            "model": cpu_model,
+            "cores": 40,
+            "threads": 80,
+            "codename": "Cascade Lake",
+            "sockets": [
+                {"id": 0, "model": cpu_model, "cores": 20, "threads": 40},
+                {"id": 1, "model": cpu_model, "cores": 20, "threads": 40},
+            ],
+            "hostname": hostname,
+            "prompt": f"{hostname} login: ",
+            "ram_modules": {"count": 8, "total_mb": 8 * 32 * 1024, "speeds": [2933], "types": ["DDR4"]},
+            "mem_total_gib": 251.5,
+        })
+        m.update({
+            "cpu_pct": 23.4,
+            "cpu_sockets": [{"id": 0, "pct": 18.1}, {"id": 1, "pct": 28.7}],
+            "ram_total": 251.5,
+            "ram_used": 42.3,
+            "ram_pct": 16.8,
+            "gpus": [
+                {"name": "NVIDIA Quadro RTX 4000", "util": 12.4, "mem_used": 1024.0,
+                 "mem_total": 8192.0, "temp": 43.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16"},
+            ],
+            "cpu_temps": [
+                {"pkg": ("Package id 0", 45.0),
+                 "cores": [("Core 0", 41.0), ("Core 1", 44.0), ("Core 2", 48.0), ("Core 3", 52.0)]},
+                {"pkg": ("Package id 1", 47.0),
+                 "cores": [("Core 0", 43.0), ("Core 1", 46.0), ("Core 2", 49.0), ("Core 3", 50.0)]},
+            ],
+            "disk": {"total": 2048 * (1024 ** 3), "free": 1536 * (1024 ** 3)},
+            "net": {"iface": "enp4s0", "speed_mbps": 10000,
+                    "rx_rate": 12.4 * 1024 * 1024, "tx_rate": 2.1 * 1024 * 1024},
+        })
     return build_view(m, static, rows, cols, full=True, boot=False)
 
 
@@ -1499,15 +1711,17 @@ def main():
     for arg in sys.argv:
         if arg == "--mock":
             mock_kind = "same"
-        elif arg == "--mock=mixed":
-            mock_kind = "mixed"
+        elif arg.startswith("--mock="):
+            mock_kind = arg.split("=", 1)[1]
     if mock_kind:
+        if mock_kind not in ("same", "mixed", "dual"):
+            mock_kind = "same"
         rows, cols = 30, 100
         for arg in sys.argv:
             m_size = re.match(r"--size=(\d+)x(\d+)$", arg)
             if m_size:
                 cols, rows = int(m_size.group(1)), int(m_size.group(2))
-        view = mock_demo_view(rows, cols, mixed=(mock_kind == "mixed"))
+        view = mock_demo_view(rows, cols, variant=mock_kind)
         sys.stdout.buffer.write((view["full"] + "\x1b[0m\x1b[?25h").encode("utf-8"))
         sys.stdout.buffer.flush()
         return 0
