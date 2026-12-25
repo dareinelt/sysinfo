@@ -1092,6 +1092,36 @@ def cpu_static_info():
     }
 
 
+def read_rapl_packages():
+    """Read RAPL package energy counters: {key: {"name", "energy", "max"}} in µJ."""
+    base = "/sys/class/powercap"
+    packages = {}
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return packages
+    for entry in entries:
+        if not entry.startswith("intel-rapl") or entry.count(":") != 1:
+            continue
+        path = os.path.join(base, entry)
+        try:
+            with open(os.path.join(path, "name"), "r", encoding="ascii") as f:
+                name = f.read().strip()
+            if not name.startswith("package"):
+                continue
+            with open(os.path.join(path, "energy_uj"), "r", encoding="ascii") as f:
+                energy = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            with open(os.path.join(path, "max_energy_range_uj"), "r", encoding="ascii") as f:
+                max_energy = int(f.read().strip())
+        except (OSError, ValueError):
+            max_energy = None
+        packages[entry] = {"name": name, "energy": energy, "max": max_energy}
+    return packages
+
+
 def read_mem():
     vals = {}
     with open("/proc/meminfo", "r", encoding="ascii") as f:
@@ -1163,9 +1193,16 @@ def read_gpus():
         return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
 
     base = "name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version"
-    lines = query(base + ",pci.bus_id,pcie.link.gen.max,pcie.link.width.max")
-    if not lines or any(len(ln.split(",")) < 9 for ln in lines):
-        lines = query(base)
+    lines = []
+    for extra in (",pci.bus_id,pcie.link.gen.max,pcie.link.width.max,power.draw",
+                  ",pci.bus_id,pcie.link.gen.max,pcie.link.width.max",
+                  ""):
+        fields = base + extra
+        expected = len(fields.split(","))
+        lines = query(fields)
+        if lines and all(len(ln.split(",")) >= expected for ln in lines):
+            break
+        lines = []
 
     def num(s):
         try:
@@ -1182,10 +1219,13 @@ def read_gpus():
         if not name.upper().startswith("NVIDIA"):
             name = "NVIDIA " + name
         pcie = None
+        power = None
         bus_id = ""
         if len(parts) >= 9:
             bus_id = parts[6]
             pcie = pcie_link_text(parts[7], parts[8])
+        if len(parts) >= 10:
+            power = num(parts[9])
         if not pcie:
             pcie = read_pcie_link_from_sysfs(bus_id)
         gpus.append({
@@ -1196,6 +1236,7 @@ def read_gpus():
             "temp": num(parts[4]),
             "driver": parts[5],
             "pcie": pcie,
+            "power": power,
         })
     return gpus
 
@@ -1333,6 +1374,14 @@ def fmt_rate(bytes_per_sec):
     if bytes_per_sec >= 1024.0:
         return f"{de(bytes_per_sec / 1024.0)} KiB/s"
     return f"{bytes_per_sec:.0f} B/s"
+
+
+def fmt_watts(watts):
+    if watts is None:
+        return "n/a"
+    if watts >= 100.0:
+        return f"{watts:.0f} W"
+    return f"{de(watts)} W"
 
 
 def net_traffic_color(bytes_per_sec, capacity_bps):
@@ -1691,6 +1740,8 @@ class Collector:
         self.net_iface = default_network_interface()
         self.prev_net = None
         self.prev_net_time = None
+        self.prev_rapl = read_rapl_packages()
+        self.prev_rapl_time = time.monotonic()
         self.smart_status = None
         self.smart_time = None
 
@@ -1757,6 +1808,37 @@ class Collector:
                 cpu_sockets.append({"id": pkg, "pct": pct})
         self.prev_per_cpu = per_cpu
 
+        rapl = read_rapl_packages()
+        now_mono = time.monotonic()
+        cpu_power = None
+        power_by_socket = {}
+        elapsed = now_mono - self.prev_rapl_time
+        if rapl and self.prev_rapl and elapsed > 0:
+            total_w = 0.0
+            for key, cur in rapl.items():
+                prev = self.prev_rapl.get(key)
+                if prev is None:
+                    continue
+                delta = cur["energy"] - prev["energy"]
+                if delta < 0:
+                    wrap = cur["max"] or prev["max"]
+                    if wrap:
+                        delta += wrap
+                if delta < 0:
+                    continue
+                watts = delta / 1_000_000.0 / elapsed
+                total_w += watts
+                if cur["name"].startswith("package-"):
+                    suffix = cur["name"].split("-", 1)[1]
+                    if suffix.isdigit():
+                        power_by_socket[int(suffix)] = watts
+            if power_by_socket:
+                cpu_power = total_w
+        self.prev_rapl = rapl
+        self.prev_rapl_time = now_mono
+        for sock in cpu_sockets:
+            sock["power"] = power_by_socket.get(sock["id"])
+
         now = datetime.datetime.now()
         weekday = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")[now.weekday()]
         tz = now.astimezone().tzname() or ""
@@ -1769,7 +1851,8 @@ class Collector:
         stamp = f"{weekday} {now.strftime('%d.%m.%Y %H:%M:%S')}"
         if tz:
             stamp += f" {tz}"
-        m = {"cpu_pct": cpu_pct, "time": stamp, "cpu_sockets": cpu_sockets}
+        m = {"cpu_pct": cpu_pct, "time": stamp, "cpu_sockets": cpu_sockets,
+             "cpu_power": cpu_power}
         m.update(read_mem())
         m["gpus"] = read_gpus()
         m["cpu_temps"] = read_cpu_temps()
@@ -1802,7 +1885,8 @@ def gpu_multi_tokens(gpu, text_width):
         vram_pct = None
     temp_txt = f"{temp:.0f} °C" if temp is not None else "n/a"
 
-    fixed = 13 + len(util_txt) + len(vram_txt) + len(temp_txt)
+    power_txt = fmt_watts(gpu.get("power"))
+    fixed = 13 + len(util_txt) + len(vram_txt) + len(temp_txt) + len(power_txt) + 3
     if pcie_txt:
         fixed += len(pcie_txt) + 3
     # each bar is rendered as "[" + cells + "]", so four extra columns are needed
@@ -1817,6 +1901,8 @@ def gpu_multi_tokens(gpu, text_width):
     tokens = [
         (make_bar(util, bar_u), ""),
         (util_txt, C_VALUE),
+        ("·", C_DIM),
+        (power_txt, C_VALUE),
         ("·", C_DIM),
         ("VRAM", C_VALUE),
         (make_bar(vram_pct, bar_v), ""),
@@ -1928,11 +2014,13 @@ def build_content(m, st, text_width, compact=False):
     cpu_pct_text = f"{de(m['cpu_pct'])} %"
     if multi_socket:
         cpu_pct_text += " gesamt"
+    cpu_pct_text += f" · {fmt_watts(m.get('cpu_power'))}"
     add_bar_row(out, "CPU-Auslastung", m["cpu_pct"], cpu_pct_text, text_width, bar_width)
     cpu_sockets = m.get("cpu_sockets") or []
     if multi_socket and len(cpu_sockets) > 1:
         for sock in cpu_sockets:
-            add_bar_row(out, f"Sockel {sock['id']}", sock["pct"], f"{de(sock['pct'])} %", text_width, bar_width)
+            sock_text = f"{de(sock['pct'])} % · {fmt_watts(sock.get('power'))}"
+            add_bar_row(out, f"Sockel {sock['id']}", sock["pct"], sock_text, text_width, bar_width)
     ram_text = f"{de(m['ram_used'])} / {de(m['ram_total'])} GiB · {de(m['ram_pct'])} %"
     add_bar_row(out, "RAM-Auslastung", m["ram_pct"], ram_text, text_width, bar_width)
     blank()
@@ -1950,7 +2038,8 @@ def build_content(m, st, text_width, compact=False):
     elif gpus:
         gpu = gpus[0]
         if gpu["util"] is not None:
-            add_bar_row(out, "GPU-Auslastung", gpu["util"], f"{de(gpu['util'])} %", text_width, bar_width)
+            gpu_util_text = f"{de(gpu['util'])} % · {fmt_watts(gpu.get('power'))}"
+            add_bar_row(out, "GPU-Auslastung", gpu["util"], gpu_util_text, text_width, bar_width)
         else:
             add_row(out, "GPU-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
         if gpu["mem_used"] is not None and gpu["mem_total"]:
@@ -2422,19 +2511,20 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
     if variant == "mixed":
         gpus = [
             {"name": "NVIDIA Quadro RTX 4000", "util": 31.2, "mem_used": 3277.0,
-             "mem_total": 8192.0, "temp": 47.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16"},
+             "mem_total": 8192.0, "temp": 47.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16", "power": 48.7},
             {"name": "NVIDIA Quadro P620", "util": 4.0, "mem_used": 307.0,
-             "mem_total": 2048.0, "temp": 35.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x8"},
+             "mem_total": 2048.0, "temp": 35.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x8", "power": 12.4},
         ]
     else:
         gpus = [
             {"name": "NVIDIA RTX A5000", "util": 47.2, "mem_used": 5120.0,
-             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16"},
+             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16", "power": 118.6},
             {"name": "NVIDIA RTX A5000", "util": 8.6, "mem_used": 1536.0,
-             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16"},
+             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16", "power": 42.1},
         ]
     m = {
         "cpu_pct": 23.4,
+        "cpu_power": 34.6,
         "time": "Fr 25.12.2026 13:17:02 UTC",
         "ram_total": 62.7,
         "ram_used": 12.4,
@@ -2467,13 +2557,15 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
         })
         m.update({
             "cpu_pct": 23.4,
-            "cpu_sockets": [{"id": 0, "pct": 18.1}, {"id": 1, "pct": 28.7}],
+            "cpu_power": 96.5,
+            "cpu_sockets": [{"id": 0, "pct": 18.1, "power": 42.3},
+                            {"id": 1, "pct": 28.7, "power": 54.2}],
             "ram_total": 251.5,
             "ram_used": 42.3,
             "ram_pct": 16.8,
             "gpus": [
                 {"name": "NVIDIA Quadro RTX 4000", "util": 12.4, "mem_used": 1024.0,
-                 "mem_total": 8192.0, "temp": 43.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16"},
+                 "mem_total": 8192.0, "temp": 43.0, "driver": "620.73.04", "pcie": "PCIe 3.0 x16", "power": 21.5},
             ],
             "cpu_temps": [
                 {"pkg": ("Package id 0", 45.0),
