@@ -706,7 +706,17 @@ class Collector:
             cpu_pct = 0.0
         now = datetime.datetime.now()
         weekday = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")[now.weekday()]
-        m = {"cpu_pct": cpu_pct, "time": f"{weekday} {now.strftime('%d.%m.%Y %H:%M:%S')}"}
+        tz = now.astimezone().tzname() or ""
+        if not tz:
+            try:
+                with open("/etc/timezone", "r", encoding="utf-8") as f:
+                    tz = f.read().strip()
+            except OSError:
+                tz = "UTC"
+        stamp = f"{weekday} {now.strftime('%d.%m.%Y %H:%M:%S')}"
+        if tz:
+            stamp += f" {tz}"
+        m = {"cpu_pct": cpu_pct, "time": stamp}
         m.update(read_mem())
         m["gpu"] = read_gpu()
         m["cpu_temps"] = read_cpu_temps()
@@ -806,10 +816,17 @@ def build_content(m, st, text_width, compact=False):
     ], text_width)
     blank()
 
-    add_row(out, "", [
+    footer_tokens = [
         ("Stand", C_VALUE), (m["time"], C_VALUE), ("·", C_DIM),
         ("Aktualisierung alle 1 s", C_DIM),
-    ], text_width)
+    ]
+    footer_width = sum(len(w) for w, _ in footer_tokens) + len(footer_tokens) - 1
+    if footer_width > max(10, text_width - LABEL_W):
+        footer_tokens = [
+            ("Stand", C_VALUE), (m["time"], C_VALUE), ("·", C_DIM),
+            ("1 s", C_DIM),
+        ]
+    add_row(out, "", footer_tokens, text_width)
     return out
 
 

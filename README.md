@@ -74,7 +74,7 @@ Ablauf:
 - Während der Benutzername- oder Passwortabfrage werden die dynamischen Werte jede Sekunde per Cursor-Save/Restore aktualisiert, ohne die Eingabe zu stören.
 - Während einer angemeldeten Sitzung zeichnet das Dashboard nicht; nach dem Logout erscheint es erneut.
 - Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
-- Statuszeile im Kasten: `Stand <Wochentag> <Datum> <Uhrzeit> · Aktualisierung alle 1 s`, z. B. `Stand Fr 25.12.2026 14:14:04 · Aktualisierung alle 1 s`.
+- Statuszeile im Kasten: `Stand <Wochentag> <Datum> <Uhrzeit> <Zeitzone> · Aktualisierung alle 1 s`, z. B. `Stand Fr 25.12.2026 13:15:26 UTC · Aktualisierung alle 1 s` (Zeitzone des Systems, z. B. `UTC`, `CET`/`CEST`).
 
 ### Deaktivieren / Entfernen
 
