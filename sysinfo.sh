@@ -1250,6 +1250,29 @@ def read_link_speed(iface):
     return None
 
 
+def read_ipv4_address(iface):
+    """Primary IPv4 address of an interface (SIOCGIFADDR, fallback to `ip`)."""
+    try:
+        import fcntl
+        import struct
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            req = struct.pack("256s", iface[:15].encode("utf-8"))
+            res = fcntl.ioctl(sock.fileno(), 0x8915, req)
+        return socket.inet_ntoa(res[20:24])
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "dev", iface],
+            capture_output=True, text=True, timeout=3)
+        match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", res.stdout or "")
+        if match:
+            return match.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def fmt_link_speed(mbps):
     if mbps is None:
         return "n/a"
@@ -1657,6 +1680,7 @@ class Collector:
         self.prev_net_time = now
         return {
             "iface": self.net_iface,
+            "ip": read_ipv4_address(self.net_iface),
             "speed_mbps": read_link_speed(self.net_iface),
             "rx_rate": rx_rate,
             "tx_rate": tx_rate,
@@ -1958,8 +1982,10 @@ def build_content(m, st, text_width, compact=False):
     if net:
         speed_mbps = net.get("speed_mbps")
         capacity_bps = (speed_mbps * 1_000_000.0 / 8.0) if speed_mbps else None
-        add_row(out, "Netzwerk", [
-            (net["iface"], C_VALUE),
+        net_tokens = [(net["iface"], C_VALUE)]
+        if net.get("ip"):
+            net_tokens += [("·", C_DIM), (net["ip"], C_VALUE)]
+        add_row(out, "Netzwerk", net_tokens + [
             ("·", C_DIM),
             (fmt_link_speed(speed_mbps), C_VALUE),
             ("·", C_DIM),
@@ -2373,7 +2399,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
         "cpu_temps": [single_temp],
         "disk": {"total": 1024 * (1024 ** 3), "free": 612 * (1024 ** 3)},
         "smart": "ok",
-        "net": {"iface": "enp4s0", "speed_mbps": 2500,
+        "net": {"iface": "enp4s0", "ip": "192.168.25.95", "speed_mbps": 2500,
                 "rx_rate": 3.4 * 1024 * 1024, "tx_rate": 0.0},
     }
     if variant == "dual":
@@ -2410,7 +2436,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
                  "cores": [("Core 0", 43.0), ("Core 1", 46.0), ("Core 2", 49.0), ("Core 3", 50.0)]},
             ],
             "disk": {"total": 2048 * (1024 ** 3), "free": 1536 * (1024 ** 3)},
-            "net": {"iface": "enp4s0", "speed_mbps": 10000,
+            "net": {"iface": "enp4s0", "ip": "192.168.25.95", "speed_mbps": 10000,
                     "rx_rate": 12.4 * 1024 * 1024, "tx_rate": 2.1 * 1024 * 1024},
         })
     return build_view(m, static, rows, cols, full=True, boot=False)
