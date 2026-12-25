@@ -2,8 +2,8 @@
 
 ![Live-Infokasten vor dem Login auf tty1](docs/screenshot.png)
 
-Automatisierte Ersteinrichtung für Ubuntu-Systeme mit Intel-CPU und NVIDIA-Grafikkarte:
-Systemaktualisierung, Treiberinstallation, Firmwareaktualisierung und ein
+Automatisierte Ersteinrichtung für Ubuntu-Systeme mit Intel-CPU und einer oder mehreren
+NVIDIA-Grafikkarten: Systemaktualisierung, Treiberinstallation, Firmwareaktualisierung und ein
 Live-Infokasten vor dem Login auf `tty1`.
 
 Entwickelt und getestet auf Ubuntu 26.04 LTS (Intel Core i7-6700, NVIDIA Quadro RTX 4000).
@@ -26,8 +26,10 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - Fehler bei LVFS/keinen Geräten werden abgefangen und geloggt, ohne den Lauf abzubrechen
 4. **Infokasten vor dem Login (tty1)**
    - Live-Dashboard oberhalb des echten `agetty`/`login`-Prompts, Aktualisierung jede Sekunde
-   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte + Treiber + CUDA-Toolkit-Version + VRAM, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung, CPU-Kern- und GPU-Temperatur, freier SSD-Speicher
+   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + VRAM, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur, freier SSD-Speicher, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
    - RAM-Module werden über `dmidecode` ermittelt (Anzahl, Kapazität, DDR-Typ, konfigurierte Geschwindigkeit z. B. 2133/2666/2933/3200 MT/s); ohne `dmidecode` wird die nutzbare Gesamtmenge angezeigt
+   - **Multi-GPU**: alle NVIDIA-GPUs werden erkannt und einzeln dargestellt (siehe Abschnitt [Multi-GPU](#multi-gpu))
+   - **Netzwerk**: nur physische Interfaces werden berücksichtigt (Schnittstelle der Default-Route; virtuelle Interfaces wie `lo`, Bridges, Bonds, `veth`, `tun` werden ignoriert); die Traffic-Raten werden relativ zur Link-Geschwindigkeit grün (< 60 %), gelb (60–85 %) oder rot (≥ 85 %) eingefärbt, bei 0 B/s blau
    - Anmeldeaufforderung unten in einer abgetrennten Zeile; während einer angemeldeten Sitzung pausiert das Dashboard und erscheint nach dem Logout wieder
    - Credit-Zeile zentriert unter dem Kasten: `sysinfo by Daniel-André Reinelt`
 
@@ -73,8 +75,16 @@ Ablauf:
 - Nach Abschluss des Bootvorgangs übernimmt das Dashboard `tty1`, zeichnet den Kasten und setzt die Anmeldeaufforderung auf die reservierte Zeile. Der echte `agetty`/`login`-Prozess bleibt aktiv und liest Benutzername/Passwort.
 - Während der Benutzername- oder Passwortabfrage werden die dynamischen Werte jede Sekunde per Cursor-Save/Restore aktualisiert, ohne die Eingabe zu stören.
 - Während einer angemeldeten Sitzung zeichnet das Dashboard nicht; nach dem Logout erscheint es erneut.
-- Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
+- Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU bzw. Grafikkarten mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD, Netzwerk), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
 - Statuszeile im Kasten: `Stand <Wochentag> <Datum> <Uhrzeit> <Zeitzone> · Aktualisierung alle 1 s`, z. B. `Stand Fr 25.12.2026 13:15:26 UTC · Aktualisierung alle 1 s` (Zeitzone des Systems, z. B. `UTC`, `CET`/`CEST`).
+
+### Multi-GPU
+
+Auf Systemen mit mehreren NVIDIA-Grafikkarten werden alle GPUs über `nvidia-smi` erfasst. Die Kopfzeile zeigt die Anzahl und das Modell (bzw. bei unterschiedlichen Modellen jede GPU einzeln mit Index) sowie das gesamte VRAM; darunter erhält jede GPU eine eigene Zeile `GPU 0`, `GPU 1`, … mit Auslastung, VRAM und Temperatur. Die separate Zeile `GPU-Temperatur` entfällt in diesem Fall, da die Temperatur je GPU in der jeweiligen Zeile erscheint.
+
+Das folgende Beispiel zeigt die Ausgabe für zwei NVIDIA RTX A5000, erzeugt mit den Mock-Daten des Dashboards (`prelogin-dashboard.py --mock --size=100x30`):
+
+![Infokasten mit zwei NVIDIA-GPUs (Mock-Daten)](docs/screenshot-multi-gpu.png)
 
 ### Deaktivieren / Entfernen
 

@@ -310,6 +310,7 @@ C_DIM = "\x1b[90m"
 C_GOOD = "\x1b[92m"
 C_WARN = "\x1b[93m"
 C_BAD = "\x1b[91m"
+C_BLUE = "\x1b[94m"
 
 CODENAMES = {
     25: "Westmere", 26: "Nehalem", 30: "Nehalem", 37: "Westmere", 44: "Westmere",
@@ -349,7 +350,7 @@ def wrap_tokens(tokens, width):
     cur = []
     cur_len = 0
     for word, color in tokens:
-        wl = len(word)
+        wl = vlen(word)
         if not cur:
             cur = [(word, color)]
             cur_len = wl
@@ -395,12 +396,16 @@ def temp_color(temp):
     return C_GOOD
 
 
-def add_bar_row(out, label, pct, value_text, text_width, bar_width):
+def make_bar(pct, bar_width):
     pct = 0.0 if pct is None else max(0.0, min(100.0, pct))
     filled = int(round(bar_width * pct / 100.0))
     color = level_color(pct)
-    bar = (C_DIM + "[" + C_RESET + color + "█" * filled + C_RESET +
-           C_DIM + "░" * (bar_width - filled) + "]" + C_RESET)
+    return (C_DIM + "[" + C_RESET + color + "█" * filled + C_RESET +
+            C_DIM + "░" * (bar_width - filled) + "]" + C_RESET)
+
+
+def add_bar_row(out, label, pct, value_text, text_width, bar_width):
+    bar = make_bar(pct, bar_width)
     out.append(pad_ansi(C_LABEL + label + C_RESET, LABEL_W) + bar + " " +
                C_VALUE + value_text + C_RESET)
 
@@ -462,7 +467,8 @@ def read_mem():
     return {"ram_total": total, "ram_used": used, "ram_pct": pct}
 
 
-def read_gpu():
+def read_gpus():
+    """Query all NVIDIA GPUs (one entry per line of nvidia-smi output)."""
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     try:
@@ -472,15 +478,9 @@ def read_gpu():
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=3, env=env)
     except Exception:
-        return None
+        return []
     if res.returncode != 0:
-        return None
-    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-    if not lines:
-        return None
-    parts = [p.strip() for p in lines[0].split(",")]
-    if len(parts) < 6:
-        return None
+        return []
 
     def num(s):
         try:
@@ -488,17 +488,121 @@ def read_gpu():
         except ValueError:
             return None
 
-    name = parts[0]
-    if not name.upper().startswith("NVIDIA"):
-        name = "NVIDIA " + name
-    return {
-        "name": name,
-        "util": num(parts[1]),
-        "mem_used": num(parts[2]),
-        "mem_total": num(parts[3]),
-        "temp": num(parts[4]),
-        "driver": parts[5],
-    }
+    gpus = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 6:
+            continue
+        name = parts[0]
+        if not name.upper().startswith("NVIDIA"):
+            name = "NVIDIA " + name
+        gpus.append({
+            "name": name,
+            "util": num(parts[1]),
+            "mem_used": num(parts[2]),
+            "mem_total": num(parts[3]),
+            "temp": num(parts[4]),
+            "driver": parts[5],
+        })
+    return gpus
+
+
+def is_physical_interface(iface):
+    """A physical NIC is backed by a hardware device (no bridges, bonds, veth, tun, ...)."""
+    if not iface or iface == "lo":
+        return False
+    return os.path.exists(f"/sys/class/net/{iface}/device")
+
+
+def default_network_interface():
+    """Physical NIC carrying the default route (fallback: first physical NIC that is up)."""
+    try:
+        with open("/proc/net/route", "r", encoding="ascii") as f:
+            lines = f.read().splitlines()[1:]
+    except OSError:
+        lines = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 8:
+            continue
+        iface, dest, flags = parts[0], parts[1], parts[3]
+        try:
+            up = int(flags, 16) & 0x1
+        except ValueError:
+            continue
+        if dest == "00000000" and up and is_physical_interface(iface):
+            return iface
+    try:
+        candidates = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return None
+    fallback = None
+    for iface in candidates:
+        if not is_physical_interface(iface):
+            continue
+        try:
+            with open(f"/sys/class/net/{iface}/operstate", "r", encoding="ascii") as f:
+                if f.read().strip() == "up":
+                    return iface
+        except OSError:
+            pass
+        if fallback is None:
+            fallback = iface
+    return fallback
+
+
+def read_link_speed(iface):
+    """Link speed of the interface in Mbit/s from sysfs, or None if unknown/down."""
+    try:
+        with open(f"/sys/class/net/{iface}/speed", "r", encoding="ascii") as f:
+            val = int(f.read().strip())
+        if val > 0:
+            return val
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def fmt_link_speed(mbps):
+    if mbps is None:
+        return "n/a"
+    if mbps >= 1000:
+        gbps = de(mbps / 1000.0, 1)
+        if gbps.endswith(",0"):
+            gbps = gbps[:-2]
+        return f"{gbps} Gbit/s"
+    return f"{mbps:.0f} Mbit/s"
+
+
+def read_net_counters(iface):
+    try:
+        with open(f"/sys/class/net/{iface}/statistics/rx_bytes", "r", encoding="ascii") as f:
+            rx = int(f.read().strip())
+        with open(f"/sys/class/net/{iface}/statistics/tx_bytes", "r", encoding="ascii") as f:
+            tx = int(f.read().strip())
+        return rx, tx
+    except (OSError, ValueError):
+        return None
+
+
+def fmt_rate(bytes_per_sec):
+    if bytes_per_sec >= 1024.0 * 1024.0:
+        return f"{de(bytes_per_sec / (1024.0 * 1024.0))} MiB/s"
+    if bytes_per_sec >= 1024.0:
+        return f"{de(bytes_per_sec / 1024.0)} KiB/s"
+    return f"{bytes_per_sec:.0f} B/s"
+
+
+def net_traffic_color(bytes_per_sec, capacity_bps):
+    """Blue when idle (0 B/s), otherwise green/yellow/red relative to the link speed."""
+    if round(bytes_per_sec) <= 0:
+        return C_BLUE
+    if capacity_bps:
+        return level_color(min(100.0, bytes_per_sec / capacity_bps * 100.0))
+    return C_VALUE
 
 
 def read_cpu_temps():
@@ -694,6 +798,33 @@ class Collector:
         self.static["cuda"] = detect_cuda_toolkit()
         self.static["ram_modules"] = read_ram_modules()
         self.static["mem_total_gib"] = read_mem()["ram_total"]
+        self.net_iface = default_network_interface()
+        self.prev_net = None
+        self.prev_net_time = None
+
+    def read_network(self):
+        if not self.net_iface:
+            return None
+        counters = read_net_counters(self.net_iface)
+        if not counters:
+            return None
+        now = time.monotonic()
+        rx, tx = counters
+        rx_rate = 0.0
+        tx_rate = 0.0
+        if self.prev_net is not None and self.prev_net_time is not None:
+            elapsed = now - self.prev_net_time
+            if elapsed > 0:
+                rx_rate = max(0.0, (rx - self.prev_net[0]) / elapsed)
+                tx_rate = max(0.0, (tx - self.prev_net[1]) / elapsed)
+        self.prev_net = counters
+        self.prev_net_time = now
+        return {
+            "iface": self.net_iface,
+            "speed_mbps": read_link_speed(self.net_iface),
+            "rx_rate": rx_rate,
+            "tx_rate": tx_rate,
+        }
 
     def sample(self):
         total, idle = read_cpu_stat()
@@ -718,15 +849,54 @@ class Collector:
             stamp += f" {tz}"
         m = {"cpu_pct": cpu_pct, "time": stamp}
         m.update(read_mem())
-        m["gpu"] = read_gpu()
+        m["gpus"] = read_gpus()
         m["cpu_temps"] = read_cpu_temps()
         m["disk"] = read_disk("/")
+        m["net"] = self.read_network()
         return m
 
 
 # --------------------------------------------------------------------------
 # rendering
 # --------------------------------------------------------------------------
+
+def gpu_multi_tokens(gpu, text_width):
+    """Compact per-GPU line for multi-GPU systems: utilization, VRAM, temperature."""
+    val_width = max(10, text_width - LABEL_W)
+    util = gpu.get("util")
+    mem_used = gpu.get("mem_used")
+    mem_total = gpu.get("mem_total")
+    temp = gpu.get("temp")
+
+    util_txt = f"{de(util)} %" if util is not None else "n/a"
+    if mem_used is not None and mem_total:
+        vram_txt = f"{de(mem_used / 1024.0, 1)} / {de(mem_total / 1024.0, 1)} GiB"
+        vram_pct = mem_used / mem_total * 100.0
+    else:
+        vram_txt = "n/a"
+        vram_pct = None
+    temp_txt = f"{temp:.0f} °C" if temp is not None else "n/a"
+
+    fixed = 13 + len(util_txt) + len(vram_txt) + len(temp_txt)
+    bars_avail = max(8, val_width - fixed)
+    bar_u = min(22, max(4, bars_avail - 6))
+    bar_v = min(8, max(3, bars_avail - bar_u))
+    if bar_u + bar_v > bars_avail:
+        bar_v = max(3, bars_avail - bar_u)
+    if bar_u + bar_v > bars_avail:
+        bar_u = max(4, bars_avail - bar_v)
+
+    return [
+        (make_bar(util, bar_u), ""),
+        (util_txt, C_VALUE),
+        ("·", C_DIM),
+        ("VRAM", C_VALUE),
+        (make_bar(vram_pct, bar_v), ""),
+        (vram_txt, C_VALUE),
+        ("·", C_DIM),
+        (temp_txt, temp_color(temp) if temp is not None else C_DIM),
+    ]
+
 
 def build_content(m, st, text_width, compact=False):
     out = []
@@ -743,14 +913,27 @@ def build_content(m, st, text_width, compact=False):
     add_row(out, "Arbeitsspeicher", ram_info_tokens(st), text_width)
     blank()
 
-    gpu = m.get("gpu")
-    if gpu:
-        add_row(out, "Grafikkarte", plain_tokens(gpu["name"], C_VALUE), text_width)
-        extra = f"Treiber {gpu['driver']}"
+    gpus = m.get("gpus") or []
+    multi = len(gpus) > 1
+    if gpus:
+        extra = f"Treiber {gpus[0]['driver']}"
         if st.get("cuda"):
             extra += f" · CUDA {st['cuda']}"
-        if gpu["mem_total"]:
-            extra += f" · {de(gpu['mem_total'] / 1024.0, 1)} GiB VRAM"
+        if multi:
+            names = [g["name"] for g in gpus]
+            if len(set(names)) == 1:
+                name_txt = f"{len(gpus)}x {names[0]}"
+            else:
+                name_txt = " · ".join(f"GPU {i}: {g['name']}" for i, g in enumerate(gpus))
+            add_row(out, "Grafikkarten", plain_tokens(name_txt, C_VALUE), text_width)
+            total_mem = sum(g["mem_total"] for g in gpus if g.get("mem_total"))
+            if total_mem:
+                extra += f" · {de(total_mem / 1024.0, 1)} GiB VRAM gesamt"
+        else:
+            gpu = gpus[0]
+            add_row(out, "Grafikkarte", plain_tokens(gpu["name"], C_VALUE), text_width)
+            if gpu["mem_total"]:
+                extra += f" · {de(gpu['mem_total'] / 1024.0, 1)} GiB VRAM"
         add_row(out, "", plain_tokens(extra, C_DIM), text_width)
     else:
         add_row(out, "Grafikkarte", plain_tokens("nicht verfügbar", C_DIM), text_width)
@@ -762,16 +945,24 @@ def build_content(m, st, text_width, compact=False):
     add_bar_row(out, "RAM-Auslastung", m["ram_pct"], ram_text, text_width, bar_width)
     blank()
 
-    if gpu and gpu["util"] is not None:
-        add_bar_row(out, "GPU-Auslastung", gpu["util"], f"{de(gpu['util'])} %", text_width, bar_width)
+    if multi:
+        # one combined utilization/VRAM/temperature line per GPU keeps the view clear
+        for i, gpu in enumerate(gpus):
+            add_row(out, f"GPU {i}", gpu_multi_tokens(gpu, text_width), text_width)
+    elif gpus:
+        gpu = gpus[0]
+        if gpu["util"] is not None:
+            add_bar_row(out, "GPU-Auslastung", gpu["util"], f"{de(gpu['util'])} %", text_width, bar_width)
+        else:
+            add_row(out, "GPU-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
+        if gpu["mem_used"] is not None and gpu["mem_total"]:
+            vpct = gpu["mem_used"] / gpu["mem_total"] * 100.0
+            vtext = f"{gpu['mem_used']:.0f} / {gpu['mem_total']:.0f} MiB · {de(vpct, 2)} %"
+            add_bar_row(out, "VRAM-Auslastung", vpct, vtext, text_width, bar_width)
+        else:
+            add_row(out, "VRAM-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
     else:
         add_row(out, "GPU-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
-
-    if gpu and gpu["mem_used"] is not None and gpu["mem_total"]:
-        vpct = gpu["mem_used"] / gpu["mem_total"] * 100.0
-        vtext = f"{gpu['mem_used']:.0f} / {gpu['mem_total']:.0f} MiB · {de(vpct, 2)} %"
-        add_bar_row(out, "VRAM-Auslastung", vpct, vtext, text_width, bar_width)
-    else:
         add_row(out, "VRAM-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
     blank()
 
@@ -795,8 +986,10 @@ def build_content(m, st, text_width, compact=False):
     else:
         add_row(out, "CPU-Temperatur", plain_tokens("nicht verfügbar", C_DIM), text_width)
 
-    if gpu and gpu["temp"] is not None:
-        add_row(out, "GPU-Temperatur", [(f"{gpu['temp']:.0f} °C", temp_color(gpu["temp"]))], text_width)
+    if multi:
+        pass  # GPU temperatures are part of the per-GPU lines above
+    elif gpus and gpus[0]["temp"] is not None:
+        add_row(out, "GPU-Temperatur", [(f"{gpus[0]['temp']:.0f} °C", temp_color(gpus[0]["temp"]))], text_width)
     else:
         add_row(out, "GPU-Temperatur", plain_tokens("nicht verfügbar", C_DIM), text_width)
     blank()
@@ -814,6 +1007,25 @@ def build_content(m, st, text_width, compact=False):
         ("·", C_DIM),
         (f"{de(free_pct)} % frei", dcol),
     ], text_width)
+    blank()
+
+    net = m.get("net")
+    if net:
+        speed_mbps = net.get("speed_mbps")
+        capacity_bps = (speed_mbps * 1_000_000.0 / 8.0) if speed_mbps else None
+        add_row(out, "Netzwerk", [
+            (net["iface"], C_VALUE),
+            ("·", C_DIM),
+            (fmt_link_speed(speed_mbps), C_VALUE),
+            ("·", C_DIM),
+            ("↓", C_VALUE),
+            (fmt_rate(net["rx_rate"]), net_traffic_color(net["rx_rate"], capacity_bps)),
+            ("·", C_DIM),
+            ("↑", C_VALUE),
+            (fmt_rate(net["tx_rate"]), net_traffic_color(net["tx_rate"], capacity_bps)),
+        ], text_width)
+    else:
+        add_row(out, "Netzwerk", plain_tokens("nicht verfügbar", C_DIM), text_width)
     blank()
 
     footer_tokens = [
@@ -1168,7 +1380,54 @@ class Dashboard:
             pass
 
 
+def mock_demo_view(rows=30, cols=100):
+    """Demo frame for a system with two NVIDIA GPUs and network traffic (docs/screenshots)."""
+    hostname = "gpu-workstation"
+    static = {
+        "model": "Intel(R) Xeon(R) E-2274G CPU @ 4.00GHz",
+        "cores": 4,
+        "threads": 8,
+        "codename": "Coffee Lake",
+        "hostname": hostname,
+        "prompt": f"{hostname} login: ",
+        "cuda": "12.4",
+        "ram_modules": {"count": 4, "total_mb": 4 * 16 * 1024, "speeds": [2666], "types": ["DDR4"]},
+        "mem_total_gib": 62.7,
+    }
+    m = {
+        "cpu_pct": 23.4,
+        "time": "Fr 25.12.2026 13:17:02 UTC",
+        "ram_total": 62.7,
+        "ram_used": 12.4,
+        "ram_pct": 19.8,
+        "gpus": [
+            {"name": "NVIDIA RTX A5000", "util": 47.2, "mem_used": 5120.0,
+             "mem_total": 24576.0, "temp": 52.0, "driver": "620.73.04"},
+            {"name": "NVIDIA RTX A5000", "util": 8.6, "mem_used": 1536.0,
+             "mem_total": 24576.0, "temp": 39.0, "driver": "620.73.04"},
+        ],
+        "cpu_temps": [
+            ("Package id 0", 39.0), ("Core 0", 36.0), ("Core 1", 39.0),
+            ("Core 2", 38.0), ("Core 3", 41.0),
+        ],
+        "disk": {"total": 1024 * (1024 ** 3), "free": 612 * (1024 ** 3)},
+        "net": {"iface": "enp4s0", "speed_mbps": 2500,
+                "rx_rate": 3.4 * 1024 * 1024, "tx_rate": 0.0},
+    }
+    return build_view(m, static, rows, cols, full=True, boot=False)
+
+
 def main():
+    if "--mock" in sys.argv:
+        rows, cols = 30, 100
+        for arg in sys.argv:
+            m_size = re.match(r"--size=(\d+)x(\d+)$", arg)
+            if m_size:
+                cols, rows = int(m_size.group(1)), int(m_size.group(2))
+        view = mock_demo_view(rows, cols)
+        sys.stdout.buffer.write((view["full"] + "\x1b[0m\x1b[?25h").encode("utf-8"))
+        sys.stdout.buffer.flush()
+        return 0
     if "--once" in sys.argv:
         try:
             sz = os.get_terminal_size(1)
