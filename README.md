@@ -127,7 +127,7 @@ Der PCIe-Link wird je GPU als maximal mögliche Anbindung angezeigt (z. B. `PCIe
 
 ![Infokasten mit gemischten NVIDIA-GPUs: Quadro RTX 4000 und Quadro P620 (Mock-Daten)](docs/screenshot-multi-gpu-mixed.png)
 
-Beide Beispiele wurden mit den Mock-Daten des Dashboards erzeugt (`prelogin-dashboard.py --mock --size=100x30` bzw. `--mock=mixed --size=100x30`).
+Beide Beispiele wurden mit den Mock-Daten des Dashboards erzeugt (`prelogin-dashboard.py --mock --size=100x32` bzw. `--mock=mixed --size=100x34`).
 
 ### Mehr-Sockel-Systeme
 
@@ -137,9 +137,15 @@ Bei Systemen mit mehreren CPU-Sockeln (z. B. Dual-Socket Xeon) wird die Ausgabe 
 - **CPU-Auslastung:** Der Gesamtwert wird mit `gesamt` gekennzeichnet, darunter erhält jeder Sockel eine eigene Zeile `Sockel 0`, `Sockel 1` mit Balken und Prozentwert (ermittelt aus `/proc/stat` je logischer CPU, gruppiert über `/sys/devices/system/cpu/cpu*/topology/physical_package_id`).
 - **CPU-Temperatur:** Je Sockel eine Zeile `Sockel N: Paket … °C · max. Kern … °C` (aus den coretemp-hwmon-Geräten je Package). Auf Single-Socket-Systemen bleibt die bisherige Darstellung mit allen Kernwerten in einer Zeile erhalten.
 
-Das Beispiel zeigt ein Dual-Socket-System mit 2× Intel Xeon Gold 6248, erzeugt mit den Mock-Daten des Dashboards (`prelogin-dashboard.py --mock=dual --size=100x32`):
+Das Beispiel zeigt ein Dual-Socket-System mit 2× Intel Xeon Gold 6248, erzeugt mit den Mock-Daten des Dashboards (`prelogin-dashboard.py --mock=dual --size=100x36`):
 
 ![Infokasten auf einem Dual-Socket-System (Mock-Daten)](docs/screenshot-multi-socket.png)
+
+### Worst-Case-Layout
+
+Das Worst-Case-Beispiel zeigt die maximale gleichzeitige Auslastung des Kastens: zwei 32-Kern-CPUs (2× Intel Xeon Platinum 8358, 64 Kerne / 128 Threads, 512 GiB RAM) und vier NVIDIA RTX A5000 mit 96 GiB VRAM gesamt, dazu je Sockel eigene Auslastungs- und Temperaturzeilen sowie eine Zeile pro GPU. Erzeugt mit `prelogin-dashboard.py --mock=worst --size=100x40`:
+
+![Infokasten im Worst-Case: zwei 32-Kern-CPUs und vier NVIDIA RTX A5000 (Mock-Daten)](docs/screenshot-worst-case.png)
 
 ### Deaktivieren / Entfernen
 

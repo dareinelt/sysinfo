@@ -2490,6 +2490,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
     variant="same"  : two identical NVIDIA GPUs
     variant="mixed" : mixed NVIDIA GPUs (RTX 4000 + P620)
     variant="dual"  : dual-socket Xeon system with one NVIDIA GPU
+    variant="worst" : worst case - two 32-core CPUs and four NVIDIA RTX A5000
     """
     hostname = "gpu-workstation"
     cpu_model = "Intel(R) Xeon(R) E-2274G CPU @ 4.00GHz"
@@ -2578,6 +2579,52 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
                     "rx_rate": 12.4 * 1024 * 1024, "tx_rate": 2.1 * 1024 * 1024},
             "uptime": 12 * 86400 + 4 * 3600 + 41 * 60,
         })
+    if variant == "worst":
+        hostname = "gpu-server-01"
+        cpu_model = "Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz"
+        static.update({
+            "model": cpu_model,
+            "cores": 64,
+            "threads": 128,
+            "codename": "Ice Lake",
+            "sockets": [
+                {"id": 0, "model": cpu_model, "cores": 32, "threads": 64},
+                {"id": 1, "model": cpu_model, "cores": 32, "threads": 64},
+            ],
+            "hostname": hostname,
+            "prompt": f"{hostname} login: ",
+            "ram_modules": {"count": 16, "total_mb": 16 * 32 * 1024, "speeds": [3200], "types": ["DDR4"]},
+            "mem_total_gib": 502.0,
+        })
+        m.update({
+            "cpu_pct": 61.8,
+            "cpu_power": 168.4,
+            "cpu_sockets": [{"id": 0, "pct": 58.2, "power": 81.6},
+                            {"id": 1, "pct": 65.4, "power": 86.8}],
+            "ram_total": 502.0,
+            "ram_used": 214.6,
+            "ram_pct": 42.8,
+            "gpus": [
+                {"name": "NVIDIA RTX A5000", "util": 87.4, "mem_used": 18432.0,
+                 "mem_total": 24576.0, "temp": 71.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16", "power": 198.4},
+                {"name": "NVIDIA RTX A5000", "util": 64.2, "mem_used": 14336.0,
+                 "mem_total": 24576.0, "temp": 64.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16", "power": 156.2},
+                {"name": "NVIDIA RTX A5000", "util": 45.8, "mem_used": 9216.0,
+                 "mem_total": 24576.0, "temp": 58.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16", "power": 128.6},
+                {"name": "NVIDIA RTX A5000", "util": 12.6, "mem_used": 2560.0,
+                 "mem_total": 24576.0, "temp": 43.0, "driver": "620.73.04", "pcie": "PCIe 4.0 x16", "power": 52.4},
+            ],
+            "cpu_temps": [
+                {"pkg": ("Package id 0", 58.0),
+                 "cores": [("Core 0", 62.0), ("Core 1", 66.0), ("Core 2", 69.0), ("Core 3", 71.0)]},
+                {"pkg": ("Package id 1", 61.0),
+                 "cores": [("Core 0", 64.0), ("Core 1", 68.0), ("Core 2", 70.0), ("Core 3", 74.0)]},
+            ],
+            "disk": {"total": 2048 * (1024 ** 3), "free": 1536 * (1024 ** 3)},
+            "net": {"iface": "enp4s0", "ip": "192.168.25.95", "speed_mbps": 10000,
+                    "rx_rate": 12.4 * 1024 * 1024, "tx_rate": 2.1 * 1024 * 1024},
+            "uptime": 12 * 86400 + 4 * 3600 + 41 * 60,
+        })
     return build_view(m, static, rows, cols, full=True, boot=False)
 
 
@@ -2589,7 +2636,7 @@ def main():
         elif arg.startswith("--mock="):
             mock_kind = arg.split("=", 1)[1]
     if mock_kind:
-        if mock_kind not in ("same", "mixed", "dual"):
+        if mock_kind not in ("same", "mixed", "dual", "worst"):
             mock_kind = "same"
         rows, cols = 30, 100
         for arg in sys.argv:
