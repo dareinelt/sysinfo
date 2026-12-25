@@ -1,5 +1,7 @@
 # sysinfo
 
+![Live-Infokasten vor dem Login auf tty1](docs/screenshot.png)
+
 Automatisierte Ersteinrichtung für Ubuntu-Systeme mit Intel-CPU und NVIDIA-Grafikkarte:
 Systemaktualisierung, Treiberinstallation, Firmwareaktualisierung und ein
 Live-Infokasten vor dem Login auf `tty1`.
