@@ -1,0 +1,1105 @@
+#!/usr/bin/env bash
+# sysinfo.sh - Automatisiert Systemaktualisierung, Treiber- und Firmwareinstallation
+# sowie die Installation des Live-Infokastens vor dem Login auf Ubuntu-Systemen
+# (Intel/NVIDIA).
+#
+# Nutzung: sudo ./sysinfo.sh [--reboot] [--skip-firmware]
+set -Eeuo pipefail
+
+readonly SCRIPT_NAME="$(basename "$0")"
+readonly LOG_FILE="/var/log/sysinfo-install.log"
+readonly DASHBOARD_BIN="/usr/local/bin/prelogin-dashboard.py"
+readonly DASHBOARD_UNIT="/etc/systemd/system/prelogin-dashboard.service"
+readonly GETTY_DROPIN_DIR="/etc/systemd/system/getty@tty1.service.d"
+readonly GETTY_DROPIN="${GETTY_DROPIN_DIR}/prelogin.conf"
+
+OPT_REBOOT=0
+OPT_SKIP_FIRMWARE=0
+REBOOT_RECOMMENDED=0
+NVIDIA_PRESENT=0
+
+usage() {
+  cat <<EOF
+$SCRIPT_NAME - System-Update, Treiber, Firmware und Pre-Login-Dashboard (Intel/NVIDIA)
+
+Aufruf:
+  sudo ./$SCRIPT_NAME [Optionen]
+
+Optionen:
+  --reboot         System nach erfolgreichem Abschluss automatisch neu starten
+  --skip-firmware  Firmwareaktualisierung ueber fwupd/LVFS ueberspringen
+  -h, --help       Diese Hilfe anzeigen
+
+Das Skript fuehrt folgende Schritte aus:
+  1. Systemaktualisierung (apt full-upgrade, Snap-Refresh)
+  2. Treiberinstallation (ubuntu-drivers, NVIDIA/Intel, nvtop)
+  3. Firmwareaktualisierung (linux-firmware, intel-microcode, fwupd/LVFS)
+  4. Installation des Live-Infokastens auf tty1 vor dem Login
+
+Logdatei: $LOG_FILE
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --reboot) OPT_REBOOT=1 ;;
+    --skip-firmware) OPT_SKIP_FIRMWARE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unbekannte Option: $arg" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  echo "Fehler: Dieses Skript muss als root ausgefuehrt werden (sudo ./$SCRIPT_NAME)." >&2
+  exit 1
+fi
+
+if [[ ! -r /etc/os-release ]]; then
+  echo "Fehler: /etc/os-release nicht gefunden - nur Ubuntu/Debian-Systeme werden unterstuetzt." >&2
+  exit 1
+fi
+# shellcheck disable=SC1091
+. /etc/os-release
+if [[ "${ID:-}" != "ubuntu" && "${ID_LIKE:-}" != *debian* && "${ID_LIKE:-}" != *ubuntu* ]]; then
+  echo "Warnung: ${PRETTY_NAME:-Unbekanntes System} ist kein Ubuntu-System - Ablauf wird trotzdem versucht." >&2
+fi
+
+# Logging: Konsole + Logdatei
+mkdir -p "$(dirname "$LOG_FILE")"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+# Farben (nur bei Terminalausgabe)
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_CYAN=$'\033[96m'
+  C_GREEN=$'\033[92m'; C_YELLOW=$'\033[93m'; C_RED=$'\033[91m'
+else
+  C_RESET=""; C_BOLD=""; C_CYAN=""; C_GREEN=""; C_YELLOW=""; C_RED=""
+fi
+
+STEP=0
+step()  { STEP=$((STEP + 1)); printf '\n%s[%d/4] %s%s\n%s\n' "$C_BOLD$C_CYAN" "$STEP" "$*" "$C_RESET" "────────────────────────────────────────────────────────────"; }
+info()  { printf '%s[INFO]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; }
+ok()    { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn()  { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die()   { printf '%s[FEHLER]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+on_error() {
+  local rc=$?
+  printf '\n%s[FEHLER]%s Abbruch in Zeile %s (Exit-Code %s). Siehe %s\n' \
+    "$C_RED" "$C_RESET" "${BASH_LINENO[0]:-?}" "$rc" "$LOG_FILE" >&2
+  exit "$rc"
+}
+trap on_error ERR
+
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+export APT_LISTCHANGES_FRONTEND=none
+APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=600)
+
+apt_update()  { apt-get -o DPkg::Lock::Timeout=600 update; }
+apt_install() { apt-get "${APT_OPTS[@]}" install "$@"; }
+apt_upgrade() { apt-get "${APT_OPTS[@]}" full-upgrade; }
+
+best_effort() {
+  local desc="$1"; shift
+  if "$@"; then
+    return 0
+  fi
+  local rc=$?
+  warn "${desc} fehlgeschlagen (Exit-Code ${rc}) - wird uebersprungen."
+  return 0
+}
+
+detect_nvidia() {
+  local vendor_file class_file vendor cls
+  for vendor_file in /sys/bus/pci/devices/*/vendor; do
+    [[ -r "$vendor_file" ]] || continue
+    vendor="$(cat "$vendor_file" 2>/dev/null || true)"
+    if [[ "$vendor" == "0x10de" ]]; then
+      class_file="${vendor_file%vendor}class"
+      cls="$(cat "$class_file" 2>/dev/null || true)"
+      case "$cls" in
+        0x03*) return 0 ;;
+      esac
+    fi
+  done
+  return 1
+}
+
+printf '%s========================================================================%s\n' "$C_CYAN" "$C_RESET"
+printf '%s  sysinfo - Systemeinrichtung fuer Intel/NVIDIA unter Ubuntu%s\n' "$C_BOLD" "$C_RESET"
+printf '%s========================================================================%s\n' "$C_CYAN" "$C_RESET"
+info "System: ${PRETTY_NAME:-unbekannt}, Kernel $(uname -r), Architektur $(uname -m)"
+info "Logdatei: ${LOG_FILE}"
+
+if detect_nvidia; then
+  NVIDIA_PRESENT=1
+  GPU_DESC="NVIDIA GPU (PCI 10de)"
+  if command -v lspci >/dev/null 2>&1; then
+    GPU_LINE="$(lspci 2>/dev/null | grep -iE 'vga|3d' | grep -i nvidia | head -n1 || true)"
+    if [[ -n "$GPU_LINE" ]]; then
+      GPU_DESC="${GPU_LINE#*: }"
+      GPU_DESC="${GPU_DESC#*: }"
+    fi
+  fi
+  info "NVIDIA-Grafikkarte erkannt: ${GPU_DESC}"
+else
+  info "Keine NVIDIA-Grafikkarte erkannt - NVIDIA-spezifische Schritte werden uebersprungen."
+fi
+if grep -qi 'GenuineIntel' /proc/cpuinfo 2>/dev/null; then
+  info "Intel-CPU erkannt: $(awk -F: '/^model name/{gsub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo)"
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Systemaktualisierung
+# ---------------------------------------------------------------------------
+step "Systemaktualisierung"
+info "Paketlisten werden aktualisiert ..."
+apt_update
+info "Vollstaendiges System-Upgrade wird ausgefuehrt (full-upgrade) ..."
+apt_upgrade
+ok "Systempakete sind aktuell."
+if command -v snap >/dev/null 2>&1; then
+  info "Snap-Pakete werden aktualisiert (best effort) ..."
+  best_effort "Snap-Refresh" timeout 300 snap refresh
+fi
+best_effort "Autoremove" apt-get -y -o DPkg::Lock::Timeout=600 autoremove
+ok "Systemaktualisierung abgeschlossen."
+
+# ---------------------------------------------------------------------------
+# 2. Treiberinstallation
+# ---------------------------------------------------------------------------
+step "Treiberinstallation"
+info "Basiswerkzeuge und Firmware-Pakete werden installiert ..."
+PKGS=(linux-firmware fwupd nvtop pciutils)
+if apt-cache show ubuntu-drivers-common >/dev/null 2>&1; then
+  PKGS+=(ubuntu-drivers-common)
+fi
+if grep -qi 'GenuineIntel' /proc/cpuinfo 2>/dev/null && apt-cache show intel-microcode >/dev/null 2>&1; then
+  PKGS+=(intel-microcode)
+fi
+apt_install "${PKGS[@]}"
+ok "Pakete installiert: ${PKGS[*]}"
+
+if [[ $NVIDIA_PRESENT -eq 1 ]]; then
+  if ! command -v ubuntu-drivers >/dev/null 2>&1; then
+    die "ubuntu-drivers nicht gefunden - Treiberinstallation nicht moeglich."
+  fi
+  info "Empfohlene Treiber werden ermittelt (ubuntu-drivers devices) ..."
+  ubuntu-drivers devices || true
+  info "Empfohlene Treiber werden installiert (ubuntu-drivers install) ..."
+  if ! ubuntu-drivers install; then
+    warn "ubuntu-drivers install ist fehlgeschlagen - versuche empfohlenen Treiber manuell zu installieren."
+    DRV="$(ubuntu-drivers devices 2>/dev/null | awk '/recommended/ {print $3; exit}')"
+    [[ -n "${DRV:-}" ]] || die "Kein empfohlener NVIDIA-Treiber gefunden."
+    apt_install "$DRV"
+  fi
+  ok "NVIDIA-Treiberinstallation abgeschlossen."
+
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+    ok "NVIDIA-Treiber ist aktiv: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n1)"
+  else
+    warn "NVIDIA-Treiber ist nach der Installation noch nicht geladen - Neustart erforderlich."
+    REBOOT_RECOMMENDED=1
+  fi
+else
+  info "Intel-Grafik nutzt den Kernel-Treiber i915 (Firmware in linux-firmware) - keine proprietaere Installation notwendig."
+fi
+info "GPU-Monitor: $(nvtop --version 2>/dev/null | head -n1 || echo 'nvtop installiert')"
+ok "Treiberinstallation abgeschlossen."
+
+# ---------------------------------------------------------------------------
+# 3. Firmwareaktualisierung
+# ---------------------------------------------------------------------------
+step "Firmwareaktualisierung"
+info "Firmware-Paketstand: linux-firmware $(dpkg-query -W -f='${Version}' linux-firmware 2>/dev/null || echo unbekannt)"
+if [[ $OPT_SKIP_FIRMWARE -eq 1 ]]; then
+  info "Firmwareaktualisierung ueber fwupd/LVFS wurde per --skip-firmware uebersprungen."
+else
+  if command -v fwupdmgr >/dev/null 2>&1; then
+    info "LVFS-Metadaten werden aktualisiert (fwupdmgr refresh) ..."
+    if ! timeout 180 fwupdmgr refresh --force --assume-yes; then
+      warn "fwupdmgr refresh nicht erfolgreich (z. B. kein LVFS-Zugriff) - vorhandene Metadaten werden verwendet."
+    fi
+    info "Verfuegbare Geraete-Firmware-Updates werden ermittelt ..."
+    timeout 180 fwupdmgr get-updates --assume-yes || true
+    info "Geraete-Firmware-Updates werden installiert (fwupdmgr update) ..."
+    if timeout 900 fwupdmgr update --assume-yes --no-reboot-check; then
+      ok "Firmwareaktualisierung ueber fwupd abgeschlossen."
+    else
+      warn "fwupdmgr update nicht erfolgreich oder keine aktualisierbaren Geraete vorhanden - wird uebersprungen."
+    fi
+    if timeout 60 fwupdmgr check-reboot-needed >/dev/null 2>&1; then
+      REBOOT_RECOMMENDED=1
+    fi
+  else
+    warn "fwupdmgr nicht gefunden - Geraete-Firmwareaktualisierung uebersprungen."
+  fi
+fi
+ok "Firmwareaktualisierung abgeschlossen."
+
+# ---------------------------------------------------------------------------
+# 4. Infokasten vor dem Login
+# ---------------------------------------------------------------------------
+step "Infokasten vor dem Login installieren"
+install -d -m 0755 "$(dirname "$DASHBOARD_BIN")"
+info "Dashboard-Skript wird installiert: ${DASHBOARD_BIN}"
+cat > "$DASHBOARD_BIN" <<'PRELOGIN_DASHBOARD_EOF'
+#!/usr/bin/env python3
+"""Live pre-login system dashboard on tty1, shown above the standard getty login prompt.
+
+Runs as a systemd service. Once the boot transaction has finished, it takes
+over the virtual console and draws a self-refreshing status card directly to
+/dev/tty1. The actual login prompt and authentication are handled by the
+standard Ubuntu agetty + /bin/login stack:
+
+* after boot settles, the screen is cleared, the dashboard is painted and the
+  login prompt is recreated on the reserved row (agetty keeps reading input),
+* while agetty waits for the username (or login waits for the password), the
+  dashboard refreshes its box every second using save/restore cursor so typing
+  is never disturbed,
+* while a logged-in session is active on tty1 the dashboard stays completely
+  out of the way and repaints itself after logout.
+"""
+
+import datetime
+import glob
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+REFRESH = 1.0
+LABEL_W = 16
+CREDIT = "sysinfo by Daniel-André Reinelt"
+TTY_PATH = "/dev/tty1"
+DEFAULT_SIZE = (24, 80)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+C_RESET = "\x1b[0m"
+C_BORDER = "\x1b[96m"
+C_TITLE = "\x1b[1;96m"
+C_LABEL = "\x1b[1;97m"
+C_VALUE = ""
+C_DIM = "\x1b[90m"
+C_GOOD = "\x1b[92m"
+C_WARN = "\x1b[93m"
+C_BAD = "\x1b[91m"
+
+CODENAMES = {
+    25: "Westmere", 26: "Nehalem", 30: "Nehalem", 37: "Westmere", 44: "Westmere",
+    45: "Sandy Bridge", 46: "Nehalem", 47: "Westmere", 58: "Ivy Bridge",
+    60: "Haswell", 62: "Ivy Bridge", 63: "Haswell-E", 69: "Haswell",
+    70: "Haswell", 71: "Broadwell", 79: "Broadwell-E", 85: "Skylake-SP",
+    94: "Skylake-S", 106: "Ice Lake", 140: "Tiger Lake", 141: "Tiger Lake",
+    142: "Kaby Lake-R", 158: "Kaby Lake-S", 165: "Comet Lake",
+    166: "Comet Lake", 186: "Raptor Lake", 183: "Raptor Lake",
+    154: "Alder Lake", 151: "Alder Lake", 191: "Raptor Lake",
+}
+
+
+# --------------------------------------------------------------------------
+# small formatting helpers
+# --------------------------------------------------------------------------
+
+def de(value, digits=1):
+    return f"{value:.{digits}f}".replace(".", ",")
+
+
+def vlen(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_ansi(s, width):
+    n = width - vlen(s)
+    return s + " " * n if n > 0 else s
+
+
+def plain_tokens(text, color=C_VALUE):
+    return [(w, color) for w in text.split(" ") if w]
+
+
+def wrap_tokens(tokens, width):
+    lines = []
+    cur = []
+    cur_len = 0
+    for word, color in tokens:
+        wl = len(word)
+        if not cur:
+            cur = [(word, color)]
+            cur_len = wl
+        elif cur_len + 1 + wl <= width:
+            cur.append((word, color))
+            cur_len += 1 + wl
+        else:
+            lines.append(cur)
+            cur = [(word, color)]
+            cur_len = wl
+    if cur:
+        lines.append(cur)
+    return lines or [[]]
+
+
+def add_row(out, label, tokens, text_width):
+    if isinstance(tokens, str):
+        tokens = plain_tokens(tokens)
+    val_width = max(10, text_width - LABEL_W)
+    lines = wrap_tokens(tokens, val_width)
+    for i, ln in enumerate(lines):
+        if i == 0 and label:
+            prefix = pad_ansi(C_LABEL + label + C_RESET, LABEL_W)
+        else:
+            prefix = " " * LABEL_W
+        body = " ".join(c + w + C_RESET for w, c in ln)
+        out.append(prefix + body)
+
+
+def level_color(pct):
+    if pct >= 85.0:
+        return C_BAD
+    if pct >= 60.0:
+        return C_WARN
+    return C_GOOD
+
+
+def temp_color(temp):
+    if temp >= 85.0:
+        return C_BAD
+    if temp >= 70.0:
+        return C_WARN
+    return C_GOOD
+
+
+def add_bar_row(out, label, pct, value_text, text_width, bar_width):
+    pct = 0.0 if pct is None else max(0.0, min(100.0, pct))
+    filled = int(round(bar_width * pct / 100.0))
+    color = level_color(pct)
+    bar = (C_DIM + "[" + C_RESET + color + "█" * filled + C_RESET +
+           C_DIM + "░" * (bar_width - filled) + "]" + C_RESET)
+    out.append(pad_ansi(C_LABEL + label + C_RESET, LABEL_W) + bar + " " +
+               C_VALUE + value_text + C_RESET)
+
+
+# --------------------------------------------------------------------------
+# data collection
+# --------------------------------------------------------------------------
+
+def read_cpu_stat():
+    with open("/proc/stat", "r", encoding="ascii") as f:
+        parts = f.readline().split()[1:]
+    vals = [int(x) for x in parts]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return sum(vals), idle
+
+
+def cpu_static_info():
+    with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    model_m = re.search(r"^model name\s*:\s*(.+)$", text, re.M)
+    model = model_m.group(1).strip() if model_m else "Unbekannt"
+    fam_m = re.search(r"^cpu family\s*:\s*(\d+)", text, re.M)
+    mod_m = re.search(r"^model\s*:\s*(\d+)", text, re.M)
+    threads = len(re.findall(r"^processor\s*:", text, re.M)) or (os.cpu_count() or 1)
+    pairs = set()
+    for block in text.split("\n\n"):
+        if "processor" not in block:
+            continue
+        mp = re.search(r"physical id\s*:\s*(\d+)", block)
+        mc = re.search(r"core id\s*:\s*(\d+)", block)
+        if mc:
+            pairs.add((mp.group(1) if mp else "0", mc.group(1)))
+    cores = len(pairs) if pairs else threads
+    codename = None
+    if mod_m and fam_m:
+        fam, mid = int(fam_m.group(1)), int(mod_m.group(1))
+        if fam == 6:
+            codename = CODENAMES.get(mid)
+        if codename is None:
+            codename = f"Familie {fam}, Modell {mid}"
+    if not codename:
+        codename = os.uname().machine
+    return {"model": model, "cores": cores, "threads": threads, "codename": codename}
+
+
+def read_mem():
+    vals = {}
+    with open("/proc/meminfo", "r", encoding="ascii") as f:
+        for _ in range(8):
+            line = f.readline()
+            if not line:
+                break
+            k, v = line.split(":", 1)
+            vals[k] = int(v.split()[0])
+    total = vals.get("MemTotal", 0) / 1024.0 / 1024.0
+    avail = vals.get("MemAvailable", vals.get("MemFree", 0)) / 1024.0 / 1024.0
+    used = max(0.0, total - avail)
+    pct = (used / total * 100.0) if total else 0.0
+    return {"ram_total": total, "ram_used": used, "ram_pct": pct}
+
+
+def read_gpu():
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    try:
+        res = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, env=env)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    parts = [p.strip() for p in lines[0].split(",")]
+    if len(parts) < 6:
+        return None
+
+    def num(s):
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    name = parts[0]
+    if not name.upper().startswith("NVIDIA"):
+        name = "NVIDIA " + name
+    return {
+        "name": name,
+        "util": num(parts[1]),
+        "mem_used": num(parts[2]),
+        "mem_total": num(parts[3]),
+        "temp": num(parts[4]),
+        "driver": parts[5],
+    }
+
+
+def read_cpu_temps():
+    result = []
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            with open(os.path.join(hw, "name"), "r", encoding="ascii") as f:
+                if f.read().strip() != "coretemp":
+                    continue
+        except OSError:
+            continue
+        entries = {}
+        for label_path in glob.glob(os.path.join(hw, "temp*_label")):
+            m = re.search(r"temp(\d+)_label$", label_path)
+            if not m:
+                continue
+            idx = m.group(1)
+            try:
+                with open(label_path, "r", encoding="ascii") as f:
+                    label = f.read().strip()
+                with open(os.path.join(hw, f"temp{idx}_input"), "r", encoding="ascii") as f:
+                    val = int(f.read().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            entries[label] = val
+
+        def sort_key(name):
+            low = name.lower()
+            cm = re.search(r"(\d+)", name)
+            num = int(cm.group(1)) if cm else 99
+            if "package" in low:
+                return (0, num)
+            if "core" in low:
+                return (1, num)
+            return (2, num)
+
+        result = [(k, entries[k]) for k in sorted(entries, key=sort_key)]
+        if result:
+            break
+
+    if not result:
+        for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            try:
+                with open(os.path.join(tz, "type"), "r", encoding="ascii") as f:
+                    ztype = f.read().strip()
+                with open(os.path.join(tz, "temp"), "r", encoding="ascii") as f:
+                    val = int(f.read().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if ztype in ("x86_pkg_temp", "acpitz"):
+                result.append((ztype, val))
+    return result
+
+
+def read_disk(path="/"):
+    st = os.statvfs(path)
+    total = st.f_blocks * st.f_frsize
+    free = st.f_bavail * st.f_frsize
+    return {"total": total, "free": free}
+
+
+class Collector:
+    def __init__(self):
+        self.prev_cpu = read_cpu_stat()
+        self.static = cpu_static_info()
+        self.static["hostname"] = socket.gethostname()
+        self.static["prompt"] = f"{self.static['hostname']} login: "
+
+    def sample(self):
+        total, idle = read_cpu_stat()
+        dt = total - self.prev_cpu[0]
+        di = idle - self.prev_cpu[1]
+        self.prev_cpu = (total, idle)
+        if dt > 0:
+            cpu_pct = max(0.0, min(100.0, (dt - di) / dt * 100.0))
+        else:
+            cpu_pct = 0.0
+        m = {"cpu_pct": cpu_pct, "time": datetime.datetime.now().strftime("%H:%M:%S")}
+        m.update(read_mem())
+        m["gpu"] = read_gpu()
+        m["cpu_temps"] = read_cpu_temps()
+        m["disk"] = read_disk("/")
+        return m
+
+
+# --------------------------------------------------------------------------
+# rendering
+# --------------------------------------------------------------------------
+
+def build_content(m, st, text_width, compact=False):
+    out = []
+
+    def blank():
+        if not compact:
+            out.append("")
+
+    add_row(out, "Prozessor", plain_tokens(st["model"], C_VALUE), text_width)
+    info = f"{st['cores']} Kerne / {st['threads']} Threads · {st['codename']}"
+    add_row(out, "", plain_tokens(info, C_DIM), text_width)
+    blank()
+
+    gpu = m.get("gpu")
+    if gpu:
+        add_row(out, "Grafikkarte", plain_tokens(gpu["name"], C_VALUE), text_width)
+        extra = f"Treiber {gpu['driver']}"
+        if gpu["mem_total"]:
+            extra += f" · {de(gpu['mem_total'] / 1024.0, 1)} GiB VRAM"
+        add_row(out, "", plain_tokens(extra, C_DIM), text_width)
+    else:
+        add_row(out, "Grafikkarte", plain_tokens("nicht verfügbar", C_DIM), text_width)
+    blank()
+
+    bar_width = max(10, min(24, text_width - LABEL_W - 30))
+    add_bar_row(out, "CPU-Auslastung", m["cpu_pct"], f"{de(m['cpu_pct'])} %", text_width, bar_width)
+    ram_text = f"{de(m['ram_used'])} / {de(m['ram_total'])} GiB · {de(m['ram_pct'])} %"
+    add_bar_row(out, "RAM-Auslastung", m["ram_pct"], ram_text, text_width, bar_width)
+    blank()
+
+    if gpu and gpu["util"] is not None:
+        add_bar_row(out, "GPU-Auslastung", gpu["util"], f"{de(gpu['util'])} %", text_width, bar_width)
+    else:
+        add_row(out, "GPU-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
+
+    if gpu and gpu["mem_used"] is not None and gpu["mem_total"]:
+        vpct = gpu["mem_used"] / gpu["mem_total"] * 100.0
+        vtext = f"{gpu['mem_used']:.0f} / {gpu['mem_total']:.0f} MiB · {de(vpct, 2)} %"
+        add_bar_row(out, "VRAM-Auslastung", vpct, vtext, text_width, bar_width)
+    else:
+        add_row(out, "VRAM-Auslastung", plain_tokens("nicht verfügbar", C_DIM), text_width)
+    blank()
+
+    temps = m.get("cpu_temps") or []
+    if temps:
+        tokens = []
+        cores = []
+        for name, val in temps:
+            low = name.lower()
+            if "package" in low:
+                tokens = [("Paket", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
+            else:
+                cores.append((name, val))
+        for name, val in cores:
+            label = name
+            m_core = re.search(r"(\d+)", name)
+            if "core" in name.lower() and m_core:
+                label = f"Kern {m_core.group(1)}"
+            tokens += [("·", C_DIM), (label + ":", C_VALUE), (f"{val:.0f} °C", temp_color(val))]
+        add_row(out, "CPU-Temperatur", tokens, text_width)
+    else:
+        add_row(out, "CPU-Temperatur", plain_tokens("nicht verfügbar", C_DIM), text_width)
+
+    if gpu and gpu["temp"] is not None:
+        add_row(out, "GPU-Temperatur", [(f"{gpu['temp']:.0f} °C", temp_color(gpu["temp"]))], text_width)
+    else:
+        add_row(out, "GPU-Temperatur", plain_tokens("nicht verfügbar", C_DIM), text_width)
+    blank()
+
+    disk = m["disk"]
+    free_gib = disk["free"] / (1024.0 ** 3)
+    total_gib = disk["total"] / (1024.0 ** 3)
+    free_pct = (free_gib / total_gib * 100.0) if total_gib else 0.0
+    dcol = C_GOOD if free_pct >= 20.0 else (C_WARN if free_pct >= 10.0 else C_BAD)
+    add_row(out, "SSD (/)", [
+        (f"{de(free_gib)} GiB", dcol),
+        ("frei", C_VALUE),
+        ("von", C_VALUE),
+        (f"{de(total_gib)} GiB", C_VALUE),
+        ("·", C_DIM),
+        (f"{de(free_pct)} % frei", dcol),
+    ], text_width)
+    blank()
+
+    add_row(out, "", [
+        ("Stand", C_VALUE), (m["time"], C_VALUE), ("·", C_DIM),
+        ("Aktualisierung alle 1 s", C_DIM),
+    ], text_width)
+    return out
+
+
+def build_view(m, st, rows, cols, full=False, boot=False):
+    """Build the dashboard frame for a screen of rows x cols.
+
+    Layout reserves the bottom three rows:
+        rows-2 : horizontal separator line
+        rows-1 : login prompt ("<host> login: ")
+        rows   : password prompt line after the username was entered
+    """
+    region_h = max(6, rows - 3)
+    if cols >= 64:
+        width = min(cols - 4, 100)
+    else:
+        width = max(20, cols)
+    text_width = max(16, width - 4)
+
+    content = build_content(m, st, text_width, compact=False)
+    credit_extra = 2  # blank line + credit line below the box
+    if len(content) + 2 + credit_extra > region_h:
+        content_c = build_content(m, st, text_width, compact=True)
+        if len(content_c) + 2 + credit_extra <= region_h or len(content) + 2 > region_h:
+            content = content_c
+    if len(content) + 2 > region_h and len(content) > 1:
+        content = content[:-1]
+    if len(content) + 2 > region_h:
+        content = content[:max(1, region_h - 2)]
+
+    box_h = len(content) + 2
+    show_credit = box_h + credit_extra <= region_h
+    total_h = box_h + (credit_extra if show_credit else 0)
+    top_row = max(1, (region_h - total_h) // 2 + 1)
+    left_col = max(1, (cols - width) // 2 + 1)
+    credit_row = top_row + box_h + 1
+    credit_col = max(1, (cols - vlen(CREDIT)) // 2 + 1)
+
+    title = "Systemstatus"
+    host = st["hostname"]
+    left_plain = "┌─ " + title + " "
+    right_plain = " " + host + " ─┐"
+    fill = width - len(left_plain) - len(right_plain)
+    if fill >= 1:
+        top_border = (C_BORDER + "┌─ " + C_RESET + C_TITLE + title + C_RESET +
+                      C_BORDER + " " + "─" * fill + " " + C_RESET +
+                      C_LABEL + host + C_RESET + C_BORDER + " ─┐" + C_RESET)
+    else:
+        top_border = C_BORDER + "┌" + "─" * (width - 2) + "┐" + C_RESET
+    bottom_border = C_BORDER + "└" + "─" * (width - 2) + "┘" + C_RESET
+
+    parts = []
+
+    def put(row, text):
+        parts.append(f"\x1b[{row};{left_col}H{text}")
+
+    put(top_row, top_border)
+    for i, line in enumerate(content):
+        put(top_row + 1 + i,
+            C_BORDER + "│" + C_RESET + " " + pad_ansi(line, text_width) + " " +
+            C_BORDER + "│" + C_RESET)
+    put(top_row + 1 + len(content), bottom_border)
+    box_str = "".join(parts)
+
+    sep_row = rows - 2
+    prompt_row = rows - 1
+    full_str = None
+    if full:
+        separator = C_BORDER + "─" * cols + C_RESET
+        full_str = "\x1b[2J\x1b[H" + box_str
+        if show_credit:
+            full_str += f"\x1b[{credit_row};{credit_col}H{C_TITLE}{CREDIT}{C_RESET}"
+        full_str += f"\x1b[{sep_row};1H" + separator
+        if boot:
+            # agetty prints "\r\r\n<host> login: " first; leaving the cursor on
+            # sep_row makes its login prompt appear on prompt_row.
+            full_str += f"\x1b[{sep_row};1H"
+        else:
+            full_str += f"\x1b[{prompt_row};1H" + st["prompt"]
+    return {"box": box_str, "full": full_str}
+
+
+# --------------------------------------------------------------------------
+# runtime / getty coordination
+# --------------------------------------------------------------------------
+
+def system_boot_finished():
+    """True once the boot transaction is complete and its console messages are done."""
+    try:
+        res = subprocess.run(["systemctl", "is-system-running"],
+                             capture_output=True, text=True, timeout=3)
+    except Exception:
+        return False
+    lines = (res.stdout or "").strip().splitlines()
+    state = lines[0].strip() if lines else ""
+    return state in ("running", "degraded", "maintenance")
+
+
+def write_all(fd, text):
+    raw = text.encode("utf-8", "replace")
+    while raw:
+        n = os.write(fd, raw)
+        raw = raw[n:]
+
+
+def proc_comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="ascii", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def proc_age(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="ascii", errors="replace") as f:
+            stat = f.read()
+        rest = stat.rsplit(")", 1)[1].split()
+        starttime = int(rest[19])
+        with open("/proc/uptime", "r", encoding="ascii") as f:
+            uptime = float(f.read().split()[0])
+        return max(0.0, uptime - starttime / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def proc_children(pid):
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children", "r", encoding="ascii") as f:
+            data = f.read().strip()
+        return [int(x) for x in data.split()] if data else []
+    except (OSError, ValueError):
+        return []
+
+
+def getty_info():
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", "getty@tty1.service", "-p", "MainPID", "-p", "ActiveState", "--value"],
+            capture_output=True, text=True, timeout=2)
+    except Exception:
+        return 0, "unknown"
+    pid = 0
+    state = "unknown"
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.isdigit():
+            pid = int(s)
+        elif s in ("active", "inactive", "activating", "deactivating", "failed", "reloading"):
+            state = s
+    return pid, state
+
+
+def getty_phase(pid, state):
+    """Classify what getty@tty1 is currently doing.
+
+    prompt  - agetty waits for the username
+    auth    - login waits for the password (no child shell yet)
+    session - an authenticated shell/session is active
+    wait    - getty is not running (restarting / stopped)
+    """
+    if state != "active" or pid <= 0:
+        return "wait"
+    comm = proc_comm(pid)
+    if comm == "agetty":
+        return "prompt"
+    if comm == "login":
+        return "session" if proc_children(pid) else "auth"
+    return "session"
+
+
+class Dashboard:
+    def __init__(self):
+        self.collector = Collector()
+        self.tty_fd = None
+        self.stop = False
+        self.active = False
+        self.need_repaint = False
+        self.last_pid = None
+
+    def on_signal(self, signum, frame):
+        self.stop = True
+
+    def tty_size(self):
+        try:
+            sz = os.get_terminal_size(self.tty_fd)
+            if sz.columns > 0 and sz.lines > 0:
+                return sz.lines, sz.columns
+        except OSError:
+            pass
+        try:
+            with open("/dev/vcsa1", "rb") as f:
+                head = f.read(2)
+            if len(head) == 2 and head[0] > 0 and head[1] > 0:
+                return head[0], head[1]
+        except OSError:
+            pass
+        return DEFAULT_SIZE
+
+    def reopen_tty(self):
+        try:
+            if self.tty_fd is not None:
+                os.close(self.tty_fd)
+        except OSError:
+            pass
+        self.tty_fd = None
+        for _ in range(5):
+            try:
+                self.tty_fd = os.open(TTY_PATH, os.O_WRONLY | os.O_NOCTTY)
+                return True
+            except OSError:
+                time.sleep(0.2)
+        return False
+
+    def write(self, text):
+        if self.tty_fd is None and not self.reopen_tty():
+            return False
+        try:
+            write_all(self.tty_fd, text)
+            return True
+        except OSError:
+            # e.g. EIO after the VT was briefly hung up: reopen and retry once
+            if not self.reopen_tty():
+                return False
+            try:
+                write_all(self.tty_fd, text)
+                return True
+            except OSError:
+                return False
+
+    def paint_boot(self):
+        rows, cols = self.tty_size()
+        m = self.collector.sample()
+        view = build_view(m, self.collector.static, rows, cols, full=True, boot=True)
+        return self.write("\x1b[?25l" + view["full"] + "\x1b[?25h")
+
+    def repaint_with_prompt(self):
+        rows, cols = self.tty_size()
+        m = self.collector.sample()
+        view = build_view(m, self.collector.static, rows, cols, full=True, boot=False)
+        return self.write("\x1b[?25l" + view["full"] + "\x1b[?25h")
+
+    def refresh_live(self):
+        rows, cols = self.tty_size()
+        m = self.collector.sample()
+        view = build_view(m, self.collector.static, rows, cols, full=False)
+        return self.write("\x1b[?25l\x1b7" + view["box"] + "\x1b8\x1b[?25h")
+
+    def run(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, self.on_signal)
+
+        # Let the boot transaction and all its console messages finish first,
+        # otherwise kernel/systemd boot output would overwrite the dashboard.
+        boot_deadline = time.monotonic() + 60.0
+        while not self.stop and time.monotonic() < boot_deadline:
+            if system_boot_finished():
+                break
+            time.sleep(0.3)
+        if self.stop:
+            return
+        time.sleep(0.4)  # let any last console message settle
+
+        while not self.stop and self.tty_fd is None:
+            try:
+                self.tty_fd = os.open(TTY_PATH, os.O_WRONLY | os.O_NOCTTY)
+            except OSError:
+                time.sleep(0.2)
+        if self.tty_fd is None:
+            return
+
+        # Wait until agetty is (again) waiting at its login prompt, then take
+        # over the screen: clear it, paint the dashboard and recreate the
+        # prompt on the reserved row. The real agetty process keeps reading
+        # the username from the tty.
+        prompt_pid = None
+        prompt_deadline = time.monotonic() + 20.0
+        while not self.stop and time.monotonic() < prompt_deadline:
+            pid_chk, state_chk = getty_info()
+            if getty_phase(pid_chk, state_chk) == "prompt" and proc_age(pid_chk) >= 0.25:
+                prompt_pid = pid_chk
+                break
+            time.sleep(0.2)
+
+        time.sleep(0.25)  # short baseline for CPU usage deltas
+        self.active = True
+        if prompt_pid:
+            ok = self.repaint_with_prompt()
+            self.last_pid = prompt_pid
+            self.need_repaint = not ok
+        else:
+            boot_ok = self.paint_boot()
+            self.last_pid = None
+            self.need_repaint = not boot_ok
+        next_tick = time.monotonic() + REFRESH
+
+        while not self.stop:
+            pid, unit_state = getty_info()
+            phase = getty_phase(pid, unit_state)
+            now = time.monotonic()
+
+            if phase == "wait":
+                if self.last_pid is not None:
+                    self.active = False
+                    self.need_repaint = True
+            elif phase == "session":
+                self.active = False
+                self.need_repaint = True
+                if pid:
+                    self.last_pid = pid
+            elif phase == "auth":
+                self.active = True
+            elif phase == "prompt":
+                if pid != self.last_pid:
+                    first_ever = self.last_pid is None
+                    self.last_pid = pid
+                    if not first_ever:
+                        # getty was restarted; repaint and recreate its prompt
+                        self.need_repaint = True
+                if self.need_repaint and proc_age(pid) >= 0.25:
+                    if self.repaint_with_prompt():
+                        self.active = True
+                        self.need_repaint = False
+                        next_tick = time.monotonic() + REFRESH
+
+            if (self.active and not self.need_repaint and phase in ("prompt", "auth")
+                    and now >= next_tick):
+                if self.refresh_live():
+                    next_tick = time.monotonic() + REFRESH
+                else:
+                    self.active = False
+                    self.need_repaint = True
+            time.sleep(0.2)
+
+        try:
+            os.close(self.tty_fd)
+        except OSError:
+            pass
+
+
+def main():
+    if "--once" in sys.argv:
+        try:
+            sz = os.get_terminal_size(1)
+            rows, cols = (sz.lines, sz.columns) if sz.columns > 0 and sz.lines > 0 else DEFAULT_SIZE
+        except OSError:
+            rows, cols = DEFAULT_SIZE
+        col = Collector()
+        time.sleep(0.3)
+        m = col.sample()
+        view = build_view(m, col.static, rows, cols, full=True, boot=False)
+        sys.stdout.buffer.write((view["full"] + "\x1b[0m\x1b[?25h").encode("utf-8"))
+        sys.stdout.buffer.flush()
+        return 0
+    Dashboard().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PRELOGIN_DASHBOARD_EOF
+chmod 0755 "$DASHBOARD_BIN"
+python3 -m py_compile "$DASHBOARD_BIN"
+
+info "systemd-Unit wird installiert: ${DASHBOARD_UNIT}"
+cat > "$DASHBOARD_UNIT" <<'UNIT_EOF'
+[Unit]
+Description=Live system dashboard on tty1 (pre-login)
+Documentation=man:agetty(8) man:systemd-getty-generator(8)
+After=plymouth-quit-wait.service systemd-user-sessions.service getty@tty1.service
+Wants=getty@tty1.service
+ConditionPathExists=/dev/tty1
+
+[Service]
+Type=simple
+Environment=TERM=linux
+ExecStart=/usr/local/bin/prelogin-dashboard.py
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+chmod 0644 "$DASHBOARD_UNIT"
+
+info "agetty-Drop-in wird installiert: ${GETTY_DROPIN}"
+install -d -m 0755 "$GETTY_DROPIN_DIR"
+cat > "$GETTY_DROPIN" <<'DROPIN_EOF'
+[Service]
+ExecStart=
+ExecStart=-/usr/sbin/agetty --noreset --noclear --issue-file=/dev/null - linux
+TTYVTDisallocate=no
+TTYVHangup=no
+DROPIN_EOF
+chmod 0644 "$GETTY_DROPIN"
+
+# Falls getty@tty1 frueher maskiert wurde, Maskierung entfernen
+if [[ -e /etc/systemd/system/getty@tty1.service || -L /etc/systemd/system/getty@tty1.service ]]; then
+  rm -f /etc/systemd/system/getty@tty1.service
+fi
+systemctl unmask getty@tty1.service >/dev/null 2>&1 || true
+systemctl daemon-reload
+systemctl enable getty@tty1.service >/dev/null
+systemctl enable prelogin-dashboard.service >/dev/null
+
+info "Getty und Dashboard werden neu gestartet ..."
+best_effort "getty@tty1 Neustart" systemctl restart getty@tty1.service
+systemctl restart prelogin-dashboard.service
+sleep 2
+if systemctl is-active --quiet prelogin-dashboard.service; then
+  ok "Infokasten ist aktiv auf tty1 (vor dem Login)."
+else
+  warn "prelogin-dashboard.service ist nicht aktiv - bitte 'systemctl status prelogin-dashboard.service' pruefen."
+fi
+ok "Infokasten vor dem Login installiert."
+
+# ---------------------------------------------------------------------------
+# Zusammenfassung
+# ---------------------------------------------------------------------------
+printf '\n%s========================================================================%s\n' "$C_CYAN" "$C_RESET"
+ok "Alle Schritte abgeschlossen."
+printf '  Kernel (laufend): %s\n' "$(uname -r)"
+printf '  Neuester Kernel:  %s\n' "$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n1 | sed 's#^.*/vmlinuz-##' || echo unbekannt)"
+if [[ $NVIDIA_PRESENT -eq 1 ]]; then
+  printf '  NVIDIA-Treiber:   %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
+fi
+printf '  Dashboard:        %s\n' "$(systemctl is-active prelogin-dashboard.service 2>/dev/null || true)"
+printf '  Logdatei:         %s\n' "$LOG_FILE"
+if [[ -f /var/run/reboot-required ]]; then
+  REBOOT_RECOMMENDED=1
+  info "System meldet: Neustart erforderlich (/var/run/reboot-required)."
+fi
+if [[ $REBOOT_RECOMMENDED -eq 1 ]]; then
+  warn "Neustart empfohlen/erforderlich, damit Kernel, Treiber und Firmware aktiv werden."
+  if [[ $OPT_REBOOT -eq 1 ]]; then
+    info "Neustart wird ausgefuehrt (--reboot) ..."
+    sync
+    systemctl reboot
+  else
+    info "Neustart ausfuehren mit: sudo reboot   (oder Skript erneut mit --reboot starten)"
+  fi
+else
+  info "Kein Neustart erforderlich."
+  if [[ $OPT_REBOOT -eq 1 ]]; then
+    info "Neustart wird ausgefuehrt (--reboot) ..."
+    sync
+    systemctl reboot
+  fi
+fi
