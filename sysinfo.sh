@@ -170,7 +170,7 @@ ok "Systemaktualisierung abgeschlossen."
 # ---------------------------------------------------------------------------
 step "Treiberinstallation"
 info "Basiswerkzeuge und Firmware-Pakete werden installiert ..."
-PKGS=(linux-firmware fwupd nvtop pciutils)
+PKGS=(linux-firmware fwupd nvtop pciutils dmidecode)
 if apt-cache show ubuntu-drivers-common >/dev/null 2>&1; then
   PKGS+=(ubuntu-drivers-common)
 fi
@@ -194,6 +194,27 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
     apt_install "$DRV"
   fi
   ok "NVIDIA-Treiberinstallation abgeschlossen."
+
+  # Passendes CUDA-Toolkit ermitteln und installieren
+  DRIVER_CUDA_MAX=""
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+    DRIVER_CUDA_MAX="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA UMD Version:[[:space:]]*\([0-9.]*\).*/\1/p' | head -n1 || true)"
+  fi
+  CUDA_CAND="$(LC_ALL=C apt-cache policy nvidia-cuda-toolkit 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+  if [[ -n "${CUDA_CAND:-}" && "$CUDA_CAND" != "(none)" ]]; then
+    CUDA_VER="$(printf '%s' "$CUDA_CAND" | grep -oE '^[0-9]+\.[0-9]+' || true)"
+    if [[ -n "$DRIVER_CUDA_MAX" && -n "$CUDA_VER" ]]; then
+      info "Zum System passendes CUDA-Toolkit: ${CUDA_VER} (Ubuntu-Paket ${CUDA_CAND}; Treiber unterstuetzt bis CUDA ${DRIVER_CUDA_MAX})."
+    else
+      info "Zum System passendes CUDA-Toolkit: ${CUDA_VER:-$CUDA_CAND} (Ubuntu-Paket nvidia-cuda-toolkit)."
+    fi
+    info "CUDA-Toolkit wird installiert (nvidia-cuda-toolkit) ..."
+    apt_install nvidia-cuda-toolkit
+    CUDA_INSTALLED="$( (nvcc --version 2>/dev/null || /usr/local/cuda/bin/nvcc --version 2>/dev/null) | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
+    ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VER:-unbekannt}}"
+  else
+    warn "Kein passendes CUDA-Toolkit (nvidia-cuda-toolkit) in den Paketquellen gefunden - CUDA-Installation uebersprungen."
+  fi
 
   if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
     ok "NVIDIA-Treiber ist aktiv: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n1)"
@@ -265,6 +286,7 @@ import datetime
 import glob
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -538,12 +560,140 @@ def read_disk(path="/"):
     return {"total": total, "free": free}
 
 
+def detect_cuda_toolkit():
+    """Return the installed CUDA toolkit version (e.g. "12.4") or None."""
+    candidates = []
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        candidates.append(nvcc)
+    candidates.append("/usr/local/cuda/bin/nvcc")
+    for path in candidates:
+        try:
+            res = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=3)
+        except Exception:
+            continue
+        match = re.search(r"release\s+(\d+\.\d+)", (res.stdout or "") + " " + (res.stderr or ""))
+        if match:
+            return match.group(1)
+    try:
+        res = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Version}", "nvidia-cuda-toolkit"],
+            capture_output=True, text=True, timeout=3)
+        match = re.match(r"(\d+\.\d+)", (res.stdout or "").strip())
+        if res.returncode == 0 and match:
+            return match.group(1)
+    except Exception:
+        pass
+    for version_file in ("/usr/local/cuda/version.json", "/usr/local/cuda/version.txt"):
+        try:
+            with open(version_file, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            match = re.search(r'"version"\s*:\s*"(\d+\.\d+)|CUDA Version\s+(\d+\.\d+)', text)
+            if match:
+                return match.group(1) or match.group(2)
+        except OSError:
+            continue
+    return None
+
+
+def read_ram_modules():
+    """Read installed memory modules (count, size, speed, type) via dmidecode."""
+    dmidecode = None
+    for cand in ("/usr/sbin/dmidecode", "/sbin/dmidecode", shutil.which("dmidecode")):
+        if cand and os.path.exists(cand):
+            dmidecode = cand
+            break
+    if not dmidecode:
+        return None
+    try:
+        res = subprocess.run([dmidecode, "-t", "memory"], capture_output=True, text=True, timeout=4)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+
+    devices = []
+    current = None
+    for raw in res.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("Memory Device"):
+            if current is not None:
+                devices.append(current)
+            current = {}
+            continue
+        if current is None or not line or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        current[key.strip()] = val.strip()
+    if current is not None:
+        devices.append(current)
+
+    modules = []
+    for dev in devices:
+        size_m = re.match(r"(\d+)\s*(MB|GB|TB)\b", dev.get("Size", ""))
+        if not size_m:
+            continue
+        size_val = int(size_m.group(1))
+        unit = size_m.group(2)
+        if unit == "MB":
+            size_mb = size_val
+        elif unit == "GB":
+            size_mb = size_val * 1024
+        else:
+            size_mb = size_val * 1024 * 1024
+        if size_mb <= 0:
+            continue
+        speed = 0
+        for key in ("Configured Memory Speed", "Speed"):
+            sm = re.match(r"(\d+)\s*(MT/s|MHz)?", dev.get(key, ""))
+            if sm and int(sm.group(1)) > 0:
+                speed = int(sm.group(1))
+                break
+        mem_type = dev.get("Type", "")
+        if mem_type == "Unknown":
+            mem_type = ""
+        modules.append({"size_mb": size_mb, "speed": speed, "type": mem_type})
+
+    if not modules:
+        return None
+    return {
+        "count": len(modules),
+        "total_mb": sum(m["size_mb"] for m in modules),
+        "speeds": sorted({m["speed"] for m in modules if m["speed"] > 0}),
+        "types": sorted({m["type"] for m in modules if m["type"]}),
+    }
+
+
+def ram_info_tokens(st):
+    info = st.get("ram_modules")
+    if not info:
+        total_gib = st.get("mem_total_gib") or 0.0
+        return plain_tokens(f"{de(total_gib)} GiB", C_VALUE)
+    total_gb = info["total_mb"] / 1024.0
+    if abs(total_gb - round(total_gb)) < 0.01:
+        cap = f"{int(round(total_gb))} GiB"
+    else:
+        cap = f"{de(total_gb)} GiB"
+    count = info["count"]
+    word = "Modul" if count == 1 else "Module"
+    kinds = info.get("types") or []
+    kind_txt = f" ({kinds[0]})" if len(kinds) == 1 else ""
+    tokens = [(cap, C_VALUE), ("·", C_DIM), (f"{count} {word}{kind_txt}", C_VALUE)]
+    if info["speeds"]:
+        speed_txt = "/".join(str(s) for s in info["speeds"])
+        tokens += [("·", C_DIM), (f"{speed_txt} MT/s", C_VALUE)]
+    return tokens
+
+
 class Collector:
     def __init__(self):
         self.prev_cpu = read_cpu_stat()
         self.static = cpu_static_info()
         self.static["hostname"] = socket.gethostname()
         self.static["prompt"] = f"{self.static['hostname']} login: "
+        self.static["cuda"] = detect_cuda_toolkit()
+        self.static["ram_modules"] = read_ram_modules()
+        self.static["mem_total_gib"] = read_mem()["ram_total"]
 
     def sample(self):
         total, idle = read_cpu_stat()
@@ -578,10 +728,15 @@ def build_content(m, st, text_width, compact=False):
     add_row(out, "", plain_tokens(info, C_DIM), text_width)
     blank()
 
+    add_row(out, "Arbeitsspeicher", ram_info_tokens(st), text_width)
+    blank()
+
     gpu = m.get("gpu")
     if gpu:
         add_row(out, "Grafikkarte", plain_tokens(gpu["name"], C_VALUE), text_width)
         extra = f"Treiber {gpu['driver']}"
+        if st.get("cuda"):
+            extra += f" · CUDA {st['cuda']}"
         if gpu["mem_total"]:
             extra += f" · {de(gpu['mem_total'] / 1024.0, 1)} GiB VRAM"
         add_row(out, "", plain_tokens(extra, C_DIM), text_width)
@@ -1080,6 +1235,8 @@ printf '  Neuester Kernel:  %s\n' "$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V
 if [[ $NVIDIA_PRESENT -eq 1 ]]; then
   printf '  NVIDIA-Treiber:   %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
 fi
+CUDA_SUM="$( (nvcc --version 2>/dev/null || /usr/local/cuda/bin/nvcc --version 2>/dev/null) | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
+printf '  CUDA-Toolkit:     %s\n' "${CUDA_SUM:-nicht installiert}"
 printf '  Dashboard:        %s\n' "$(systemctl is-active prelogin-dashboard.service 2>/dev/null || true)"
 printf '  Logdatei:         %s\n' "$LOG_FILE"
 if [[ -f /var/run/reboot-required ]]; then

@@ -14,8 +14,9 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - `apt-get update` und `apt-get full-upgrade` (noninteractive, mit Lock-Timeout für unattended-upgrades)
    - optionaler `snap refresh` und `apt autoremove`
 2. **Treiberinstallation**
-   - `linux-firmware`, `fwupd`, `nvtop`, `pciutils`, `ubuntu-drivers-common`, `intel-microcode` (falls verfügbar)
+   - `linux-firmware`, `fwupd`, `nvtop`, `pciutils`, `dmidecode`, `ubuntu-drivers-common`, `intel-microcode` (falls verfügbar)
    - NVIDIA: `ubuntu-drivers install` (empfohlener Treiber, z. B. `nvidia-driver-620-open`), mit Fallback auf den als „recommended“ markierten Treiber
+   - **CUDA-Toolkit**: passend zum System/Treiber wird das Ubuntu-Paket `nvidia-cuda-toolkit` (CUDA 12.4 unter Ubuntu 26.04; Treiber 620 unterstützt bis CUDA 13.5) ermittelt und installiert
    - Intel: nutzt den Kernel-Treiber `i915` (Firmware über `linux-firmware`)
 3. **Firmwareaktualisierung**
    - Paket-Firmware über `linux-firmware` (apt)
@@ -23,7 +24,8 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - Fehler bei LVFS/keinen Geräten werden abgefangen und geloggt, ohne den Lauf abzubrechen
 4. **Infokasten vor dem Login (tty1)**
    - Live-Dashboard oberhalb des echten `agetty`/`login`-Prompts, Aktualisierung jede Sekunde
-   - Anzeige: CPU-Typ und Bezeichnung, NVIDIA-Grafikkarte + Treiber, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung, CPU-Kern- und GPU-Temperatur, freier SSD-Speicher
+   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte + Treiber + CUDA-Toolkit-Version + VRAM, CPU- und RAM-Auslastung, GPU- und VRAM-Auslastung, CPU-Kern- und GPU-Temperatur, freier SSD-Speicher
+   - RAM-Module werden über `dmidecode` ermittelt (Anzahl, Kapazität, DDR-Typ, konfigurierte Geschwindigkeit z. B. 2133/2666/2933/3200 MT/s); ohne `dmidecode` wird die nutzbare Gesamtmenge angezeigt
    - Anmeldeaufforderung unten in einer abgetrennten Zeile; während einer angemeldeten Sitzung pausiert das Dashboard und erscheint nach dem Logout wieder
    - Credit-Zeile zentriert unter dem Kasten: `sysinfo by Daniel-André Reinelt`
 
@@ -69,7 +71,7 @@ Ablauf:
 - Nach Abschluss des Bootvorgangs übernimmt das Dashboard `tty1`, zeichnet den Kasten und setzt die Anmeldeaufforderung auf die reservierte Zeile. Der echte `agetty`/`login`-Prozess bleibt aktiv und liest Benutzername/Passwort.
 - Während der Benutzername- oder Passwortabfrage werden die dynamischen Werte jede Sekunde per Cursor-Save/Restore aktualisiert, ohne die Eingabe zu stören.
 - Während einer angemeldeten Sitzung zeichnet das Dashboard nicht; nach dem Logout erscheint es erneut.
-- Layout: Kasten (CPU, GPU, Auslastungen, Temperaturen, SSD), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
+- Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
 
 ### Deaktivieren / Entfernen
 
