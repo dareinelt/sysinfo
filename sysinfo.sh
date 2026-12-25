@@ -704,7 +704,9 @@ class Collector:
             cpu_pct = max(0.0, min(100.0, (dt - di) / dt * 100.0))
         else:
             cpu_pct = 0.0
-        m = {"cpu_pct": cpu_pct, "time": datetime.datetime.now().strftime("%H:%M:%S")}
+        now = datetime.datetime.now()
+        weekday = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")[now.weekday()]
+        m = {"cpu_pct": cpu_pct, "time": f"{weekday} {now.strftime('%d.%m.%Y %H:%M:%S')}"}
         m.update(read_mem())
         m["gpu"] = read_gpu()
         m["cpu_temps"] = read_cpu_temps()
