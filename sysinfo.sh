@@ -1250,6 +1250,32 @@ def read_link_speed(iface):
     return None
 
 
+def read_uptime():
+    """System uptime in seconds from /proc/uptime, or None."""
+    try:
+        with open("/proc/uptime", "r", encoding="ascii") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def fmt_uptime(seconds):
+    if seconds is None:
+        return "n/a"
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        day_txt = f"{days} Tag" if days == 1 else f"{days} Tage"
+        return f"{day_txt} · {hours} Std. · {minutes} Min."
+    if hours:
+        return f"{hours} Std. · {minutes} Min."
+    if minutes:
+        return f"{minutes} Min. · {secs} s"
+    return f"{secs} s"
+
+
 def read_ipv4_address(iface):
     """Primary IPv4 address of an interface (SIOCGIFADDR, fallback to `ip`)."""
     try:
@@ -1743,6 +1769,7 @@ class Collector:
         m["disk"] = read_disk("/")
         m["smart"] = self.read_smart_cached()
         m["net"] = self.read_network()
+        m["uptime"] = read_uptime()
         return m
 
 
@@ -1997,6 +2024,8 @@ def build_content(m, st, text_width, compact=False):
         ], text_width)
     else:
         add_row(out, "Netzwerk", plain_tokens("nicht verfügbar", C_DIM), text_width)
+    blank()
+    add_row(out, "Laufzeit", plain_tokens(fmt_uptime(m.get("uptime")), C_VALUE), text_width)
     blank()
 
     footer_tokens = [
@@ -2401,6 +2430,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
         "smart": "ok",
         "net": {"iface": "enp4s0", "ip": "192.168.25.95", "speed_mbps": 2500,
                 "rx_rate": 3.4 * 1024 * 1024, "tx_rate": 0.0},
+        "uptime": 5 * 86400 + 7 * 3600 + 23 * 60,
     }
     if variant == "dual":
         hostname = "dual-xeon-workstation"
@@ -2438,6 +2468,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
             "disk": {"total": 2048 * (1024 ** 3), "free": 1536 * (1024 ** 3)},
             "net": {"iface": "enp4s0", "ip": "192.168.25.95", "speed_mbps": 10000,
                     "rx_rate": 12.4 * 1024 * 1024, "tx_rate": 2.1 * 1024 * 1024},
+            "uptime": 12 * 86400 + 4 * 3600 + 41 * 60,
         })
     return build_view(m, static, rows, cols, full=True, boot=False)
 
