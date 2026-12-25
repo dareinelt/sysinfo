@@ -3,7 +3,11 @@
 # sowie die Installation des Live-Infokastens vor dem Login auf Ubuntu-Systemen
 # (Intel/NVIDIA).
 #
-# Nutzung: sudo ./sysinfo.sh [--reboot] [--skip-firmware]
+# Die NVIDIA-Treiber- und CUDA-Toolkit-Auswahl beruecksichtigt die erkannte
+# GPU-Generation (Pascal, Volta, Turing, Ampere, Ada, Hopper, Blackwell -
+# inkl. Tesla- und Quadro-Karten) und verhindert inkompatible Kombinationen.
+#
+# Nutzung: sudo ./sysinfo.sh [--reboot] [--skip-firmware] [--dry-run]
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
@@ -15,8 +19,21 @@ readonly GETTY_DROPIN="${GETTY_DROPIN_DIR}/prelogin.conf"
 
 OPT_REBOOT=0
 OPT_SKIP_FIRMWARE=0
+OPT_DRY_RUN=0
 REBOOT_RECOMMENDED=0
 NVIDIA_PRESENT=0
+
+GPU_DESCRIPTIONS=()
+GPU_ARCHES=()
+GPU_COMPUTE_CAPS=()
+MAX_DRIVER_BRANCH=9999
+OPEN_OK=1
+DRIVER_PKG=""
+DRIVER_BRANCH=""
+CUDA_TOOLKIT_OK=0
+CUDA_VERSION=""
+CUDA_CAND=""
+CUDA_SKIP_REASON=""
 
 usage() {
   cat <<EOF
@@ -28,11 +45,14 @@ Aufruf:
 Optionen:
   --reboot         System nach erfolgreichem Abschluss automatisch neu starten
   --skip-firmware  Firmwareaktualisierung ueber fwupd/LVFS ueberspringen
+  --dry-run        Nur erkennen und anzeigen, welche GPU-Generation erkannt wurde
+                   und welche Treiber-/CUDA-Version installiert wuerde (keine Aenderungen)
   -h, --help       Diese Hilfe anzeigen
 
 Das Skript fuehrt folgende Schritte aus:
   1. Systemaktualisierung (apt full-upgrade, Snap-Refresh)
-  2. Treiberinstallation (ubuntu-drivers, NVIDIA/Intel, nvtop)
+  2. Treiberinstallation passend zur GPU-Generation (Pascal bis Blackwell),
+     NVIDIA/Intel, CUDA-Toolkit, nvtop
   3. Firmwareaktualisierung (linux-firmware, intel-microcode, fwupd/LVFS)
   4. Installation des Live-Infokastens auf tty1 vor dem Login
 
@@ -44,6 +64,7 @@ for arg in "$@"; do
   case "$arg" in
     --reboot) OPT_REBOOT=1 ;;
     --skip-firmware) OPT_SKIP_FIRMWARE=1 ;;
+    --dry-run) OPT_DRY_RUN=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unbekannte Option: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -125,6 +146,368 @@ detect_nvidia() {
   return 1
 }
 
+# ---------------------------------------------------------------------------
+# NVIDIA GPU generation detection and compatibility matrix (Pascal .. Blackwell)
+# ---------------------------------------------------------------------------
+
+ver_ge() {
+  # true when $1 >= $2 (version comparison, e.g. "12.4" >= "12.8")
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]
+}
+
+arch_label() {
+  case "$1" in
+    pascal) echo "Pascal" ;;
+    volta) echo "Volta" ;;
+    turing) echo "Turing" ;;
+    ampere) echo "Ampere" ;;
+    ada) echo "Ada Lovelace" ;;
+    hopper) echo "Hopper" ;;
+    blackwell) echo "Blackwell" ;;
+    maxwell) echo "Maxwell" ;;
+    kepler) echo "Kepler" ;;
+    fermi) echo "Fermi" ;;
+    *) echo "Unbekannt" ;;
+  esac
+}
+
+arch_from_compute_cap() {
+  case "$1" in
+    5.0|5.2|5.3) echo maxwell ;;
+    6.0|6.1|6.2) echo pascal ;;
+    7.0|7.2) echo volta ;;
+    7.5) echo turing ;;
+    8.0|8.6|8.7) echo ampere ;;
+    8.9) echo ada ;;
+    9.0) echo hopper ;;
+    10.0|10.1|10.3|12.0|12.1|12.2) echo blackwell ;;
+    *) echo "" ;;
+  esac
+}
+
+arch_from_gpu_name() {
+  local name="$1"
+  # Chip-Codenamen aus pci.ids/lspci, z. B. GP107, GV100, TU104GL, GA102, AD102, GH100, GB202
+  case "$name" in
+    *GK[0-9]*) echo kepler; return ;;
+    *GM[0-9]*) echo maxwell; return ;;
+    *GP[0-9]*) echo pascal; return ;;
+    *GV[0-9]*) echo volta; return ;;
+    *TU[0-9]*) echo turing; return ;;
+    *GA[0-9]*) echo ampere; return ;;
+    *AD[0-9]*) echo ada; return ;;
+    *GH[0-9]*) echo hopper; return ;;
+    *GB[0-9]*) echo blackwell; return ;;
+    *GF[0-9]*|*G[89][0-9]*) echo fermi; return ;;
+  esac
+  # Fallback ueber Produktnamen (falls pci.ids keinen Codenamen kennt),
+  # inkl. Datacenter-/Tesla-Karten wie Tesla T10, T4, P100, V100, A100, H100, L40
+  case "$name" in
+    *"Quadro RTX"*) echo turing; return ;;
+    *"Tesla V100"*|*"V100"*) echo volta; return ;;
+    *"Tesla T10"*|*"Tesla T4"*|*"T10"*|*"T4"*) echo turing; return ;;
+    *"Tesla P100"*|*"P100"*|*"Tesla P40"*|*"P40"*|*"Tesla P4"*|*"Quadro P"*|*"GTX 10"*) echo pascal; return ;;
+    *"Tesla K"*|*"Quadro K"*|*"GTX 6"*|*"GTX 7"*) echo kepler; return ;;
+    *"TITAN V"*) echo volta; return ;;
+    *"RTX 20"*|*"GTX 16"*) echo turing; return ;;
+    *"RTX 30"*|*"RTX A"*|*"A100"*|*"A800"*|*"A40"*|*"A30"*|*"A10"*) echo ampere; return ;;
+    *"Ada"*|*"L40"*|*"L4"*|*"RTX 40"*) echo ada; return ;;
+    *"H100"*|*"H200"*|*"H800"*|*"GH200"*) echo hopper; return ;;
+    *"RTX 50"*|*"RTX PRO"*|*"B100"*|*"B200"*|*"GB200"*) echo blackwell; return ;;
+  esac
+  echo ""
+}
+
+arch_max_driver_major() {
+  # Hoechster NVIDIA-Treiber-Branch, der die GPU-Generation noch unterstuetzt.
+  # R580 ist der letzte Branch fuer Pascal und Volta; ab Turing sind alle
+  # aktuellen Branches geeignet (9999 = keine Einschraenkung).
+  case "$1" in
+    pascal|volta|maxwell) echo 580 ;;
+    kepler) echo 470 ;;
+    fermi) echo 390 ;;
+    *) echo 9999 ;;
+  esac
+}
+
+arch_allows_open() {
+  # Open Kernel Modules werden erst ab Turing unterstuetzt
+  case "$1" in
+    turing|ampere|ada|hopper|blackwell|unknown|"") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+arch_cuda_ok() {
+  # Ist das CUDA-Toolkit in Version $2 fuer die GPU-Generation $1 geeignet?
+  local arch="$1" cuda="$2" major="${2%%.*}"
+  case "$arch" in
+    pascal|volta|maxwell) (( major <= 12 )) ;;   # CUDA 13 hat Pascal/Volta entfernt
+    kepler) (( major <= 11 )) ;;                  # CUDA 12 hat Kepler entfernt
+    fermi) (( major <= 8 )) ;;
+    blackwell) ver_ge "$cuda" "12.8" ;;           # Blackwell erfordert CUDA >= 12.8
+    turing|ampere|ada|hopper|unknown|"") return 0 ;;
+    *) return 0 ;;
+  esac
+}
+
+cuda_min_driver_major() {
+  # Mindest-Treiber-Branch fuer ein CUDA-Toolkit (Linux x86_64)
+  local v="$1"
+  local major="${v%%.*}"
+  local minor="${v#*.}"
+  if (( major >= 13 )); then echo 580
+  elif (( major == 12 )); then
+    if (( minor <= 0 )); then echo 525
+    elif (( minor == 1 )); then echo 530
+    elif (( minor <= 3 )); then echo 535
+    else echo 550; fi
+  elif (( major == 11 )); then echo 450
+  else echo 0; fi
+}
+
+detect_nvidia_gpus() {
+  # Ermittelt alle NVIDIA-GPUs samt Generation/Compute Capability.
+  # Bevorzugt nvidia-smi (falls Treiber aktiv), sonst lspci/sysfs-Codenamen.
+  GPU_DESCRIPTIONS=()
+  GPU_ARCHES=()
+  GPU_COMPUTE_CAPS=()
+  local dev vendor cls bdf desc name cc arch out line
+
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    if out="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader,nounits 2>/dev/null)" && [[ -n "$out" ]]; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        name="$(printf '%s' "$line" | cut -d, -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        cc="$(printf '%s' "$line" | cut -d, -f2 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [[ -n "$name" ]] || continue
+        arch="$(arch_from_compute_cap "$cc")"
+        if [[ -z "$arch" ]]; then arch="$(arch_from_gpu_name "$name")"; fi
+        GPU_DESCRIPTIONS+=("$name")
+        GPU_ARCHES+=("${arch:-unknown}")
+        GPU_COMPUTE_CAPS+=("$cc")
+      done <<< "$out"
+    fi
+  fi
+
+  if [[ ${#GPU_ARCHES[@]} -eq 0 ]]; then
+    for dev in /sys/bus/pci/devices/*; do
+      [[ -r "$dev/vendor" ]] || continue
+      vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
+      [[ "$vendor" == "0x10de" ]] || continue
+      cls="$(cat "$dev/class" 2>/dev/null || true)"
+      case "$cls" in
+        0x03*) ;;
+        *) continue ;;
+      esac
+      bdf="$(basename "$dev")"
+      desc=""
+      if command -v lspci >/dev/null 2>&1; then
+        desc="$(lspci -s "$bdf" -nn 2>/dev/null | sed 's/^[^:]*:[^:]*:[^:]*: //' || true)"
+        desc="${desc#NVIDIA Corporation }"
+        desc="${desc% \[10de:*}"
+      fi
+      if [[ -z "$desc" ]]; then desc="NVIDIA GPU ${bdf}"; fi
+      arch="$(arch_from_gpu_name "$desc")"
+      GPU_DESCRIPTIONS+=("$desc")
+      GPU_ARCHES+=("${arch:-unknown}")
+      GPU_COMPUTE_CAPS+=("")
+    done
+  fi
+
+  # Nur fuer Tests/Dokumentation: Generation per Umgebungsvariable ueberschreiben,
+  # z. B. SYSINFO_TEST_GPU_ARCH="pascal" oder "turing,blackwell"
+  if [[ -n "${SYSINFO_TEST_GPU_ARCH:-}" ]]; then
+    GPU_ARCHES=()
+    local overrides=() o
+    IFS=',' read -r -a overrides <<< "$SYSINFO_TEST_GPU_ARCH"
+    for o in "${overrides[@]}"; do
+      o="$(printf '%s' "$o" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+      if [[ -n "$o" ]]; then GPU_ARCHES+=("$o"); fi
+    done
+  fi
+}
+
+list_driver_candidates() {
+  # Gibt "branch package open(0|1)" fuer alle verfuegbaren nvidia-driver-<N>[-open] aus
+  local pkg br op
+  while read -r pkg _; do
+    if [[ "$pkg" =~ ^nvidia-driver-([0-9]+)(-open)?$ ]]; then
+      br="${BASH_REMATCH[1]}"
+      op=0
+      if [[ -n "${BASH_REMATCH[2]:-}" ]]; then op=1; fi
+      printf '%s %s %s\n' "$br" "$pkg" "$op"
+    fi
+  done < <(apt-cache search --names-only '^nvidia-driver-[0-9]+(-open)?$' 2>/dev/null | sort)
+}
+
+select_driver_package() {
+  # $1 = max. erlaubter Branch (9999 = unbegrenzt), $2 = Open-Module erlaubt (1/0),
+  # $3 = empfohlenes Paket (optional). Gibt das passende Paket aus.
+  local max_branch="$1" open_ok="$2" rec="${3:-}"
+  local br pkg op best_pkg="" best_branch=0 best_open=0 line
+  local -a cands=()
+  mapfile -t cands < <(list_driver_candidates)
+
+  # 1) Empfohlenes Paket bevorzugen, wenn es zur GPU-Generation passt
+  if [[ -n "$rec" ]]; then
+    for line in "${cands[@]}"; do
+      read -r br pkg op <<< "$line"
+      if [[ "$pkg" == "$rec" ]] && (( br <= max_branch )) && { (( op == 0 )) || (( open_ok == 1 )); }; then
+        echo "$pkg"
+        return 0
+      fi
+    done
+  fi
+
+  # 2) Sonst hoechster kompatibler Branch (bei gleichem Branch Open bevorzugen, falls erlaubt)
+  for line in "${cands[@]}"; do
+    read -r br pkg op <<< "$line"
+    if (( br > max_branch )); then continue; fi
+    if (( op == 1 )) && (( open_ok == 0 )); then continue; fi
+    if (( best_branch == 0 )) || (( br > best_branch )) || { (( br == best_branch )) && (( op == 1 )) && (( best_open == 0 )); }; then
+      best_pkg="$pkg"
+      best_branch="$br"
+      best_open="$op"
+    fi
+  done
+  if [[ -n "$best_pkg" ]]; then echo "$best_pkg"; fi
+  return 0
+}
+
+driver_branch_of() {
+  if [[ "$1" =~ ^nvidia-driver-([0-9]+) ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
+}
+
+plan_nvidia_driver() {
+  # Erkennt GPU-Generationen und waehlt die passende Treiberversion (DRIVER_PKG/DRIVER_BRANCH).
+  detect_nvidia_gpus
+  local i arch label desc cc mb
+
+  if [[ ${#GPU_ARCHES[@]} -eq 0 ]]; then
+    GPU_ARCHES=("unknown")
+  fi
+  info "NVIDIA-GPU-Erkennung:"
+  for i in "${!GPU_ARCHES[@]}"; do
+    arch="${GPU_ARCHES[$i]}"
+    label="$(arch_label "$arch")"
+    desc="${GPU_DESCRIPTIONS[$i]:-NVIDIA GPU}"
+    cc="${GPU_COMPUTE_CAPS[$i]:-}"
+    if [[ -n "$cc" ]]; then
+      info "  GPU ${i}: ${desc} - Generation ${label} (Compute Capability ${cc})"
+    else
+      info "  GPU ${i}: ${desc} - Generation ${label}"
+    fi
+  done
+  if [[ -n "${SYSINFO_TEST_GPU_ARCH:-}" ]]; then
+    info "  Hinweis: GPU-Generation per SYSINFO_TEST_GPU_ARCH ueberschrieben (${SYSINFO_TEST_GPU_ARCH})"
+  fi
+
+  MAX_DRIVER_BRANCH=9999
+  OPEN_OK=1
+  for arch in "${GPU_ARCHES[@]}"; do
+    mb="$(arch_max_driver_major "$arch")"
+    if (( mb < MAX_DRIVER_BRANCH )); then MAX_DRIVER_BRANCH=$mb; fi
+    if ! arch_allows_open "$arch"; then OPEN_OK=0; fi
+  done
+
+  local rec=""
+  if command -v ubuntu-drivers >/dev/null 2>&1; then
+    info "Empfohlene Treiber laut ubuntu-drivers:"
+    ubuntu-drivers devices || true
+    rec="$(ubuntu-drivers devices 2>/dev/null | awk '/recommended/ {print $3; exit}' || true)"
+  fi
+
+  DRIVER_PKG="$(select_driver_package "$MAX_DRIVER_BRANCH" "$OPEN_OK" "$rec")"
+  DRIVER_BRANCH=""
+  if [[ -n "$DRIVER_PKG" ]]; then
+    DRIVER_BRANCH="$(driver_branch_of "$DRIVER_PKG")"
+    if [[ -n "$rec" && "$DRIVER_PKG" == "$rec" ]]; then
+      info "Treiberauswahl: ${DRIVER_PKG} (empfohlen und fuer alle erkannten GPUs geeignet)."
+    else
+      info "Treiberauswahl: ${DRIVER_PKG} (hoechste zur GPU-Generation passende Treiberversion; empfohlen war ${rec:-nicht ermittelbar})."
+    fi
+    if (( OPEN_OK == 0 )); then
+      info "Open-Kernel-Module sind erst ab Turing verfuegbar - proprietaerer Treiber wird verwendet."
+    fi
+  else
+    warn "Keine zur GPU-Generation passende Treiberversion in den Paketquellen gefunden (max. zulaessiger Branch: ${MAX_DRIVER_BRANCH}; empfohlen war ${rec:-unbekannt}). NVIDIA-Treiberinstallation wird uebersprungen."
+  fi
+}
+
+plan_cuda_toolkit() {
+  # Prueft, ob das verfuegbare nvidia-cuda-toolkit zur GPU-Generation und zum
+  # gewaehlten Treiber passt. Setzt CUDA_TOOLKIT_OK (1/0) und CUDA_SKIP_REASON.
+  CUDA_TOOLKIT_OK=0
+  CUDA_VERSION=""
+  CUDA_CAND=""
+  CUDA_SKIP_REASON=""
+
+  CUDA_CAND="$(LC_ALL=C apt-cache policy nvidia-cuda-toolkit 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+  if [[ -z "$CUDA_CAND" || "$CUDA_CAND" == "(none)" ]]; then
+    CUDA_SKIP_REASON="Kein CUDA-Toolkit (nvidia-cuda-toolkit) in den Paketquellen gefunden"
+    return 0
+  fi
+  CUDA_VERSION="$(printf '%s' "$CUDA_CAND" | grep -oE '^[0-9]+\.[0-9]+' || true)"
+  if [[ -z "$CUDA_VERSION" ]]; then
+    CUDA_SKIP_REASON="CUDA-Paketversion nicht ermittelbar (${CUDA_CAND})"
+    return 0
+  fi
+
+  # 1) Unterstuetzung der GPU-Generation durch das Toolkit
+  local arch
+  for arch in "${GPU_ARCHES[@]}"; do
+    if ! arch_cuda_ok "$arch" "$CUDA_VERSION"; then
+      case "$arch" in
+        blackwell) CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} unterstuetzt Blackwell nicht (benoetigt CUDA >= 12.8)" ;;
+        pascal|volta|maxwell) CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} unterstuetzt ${arch_label "$arch"} nicht (CUDA 13 hat die Unterstuetzung entfernt; max. CUDA 12.x)" ;;
+        *) CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} unterstuetzt ${arch_label "$arch"} nicht" ;;
+      esac
+      return 0
+    fi
+  done
+
+  # 2) Treiberanforderung des Toolkits
+  if [[ -z "${DRIVER_BRANCH:-}" ]]; then
+    CUDA_SKIP_REASON="Kein passender NVIDIA-Treiber ausgewaehlt - CUDA-Toolkit wird nicht installiert"
+    return 0
+  fi
+  local min_drv
+  min_drv="$(cuda_min_driver_major "$CUDA_VERSION")"
+  if (( DRIVER_BRANCH < min_drv )); then
+    CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} benoetigt NVIDIA-Treiber >= ${min_drv}, ausgewaehlt ist Branch ${DRIVER_BRANCH}"
+    return 0
+  fi
+
+  # 3) Bei aktivem Treiber zusaetzlich die maximal unterstuetzte CUDA-Version pruefen
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local umd=""
+    umd="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA UMD Version:[[:space:]]*\([0-9.]*\).*/\1/p' | head -n1 || true)"
+    if [[ -n "$umd" ]] && ! ver_ge "$umd" "$CUDA_VERSION"; then
+      CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} ist neuer als die vom aktiven Treiber unterstuetzte CUDA-Version ${umd}"
+      return 0
+    fi
+  fi
+
+  CUDA_TOOLKIT_OK=1
+  return 0
+}
+
+print_nvidia_plan() {
+  if [[ -n "$DRIVER_PKG" ]]; then
+    ok "Treiber: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
+  else
+    warn "Treiber: keine kompatible Version in den Paketquellen (max. Branch ${MAX_DRIVER_BRANCH})"
+  fi
+  if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
+    ok "CUDA-Toolkit: ${CUDA_VERSION} (nvidia-cuda-toolkit ${CUDA_CAND}) - kompatibel"
+  else
+    warn "CUDA-Toolkit: Installation uebersprungen - ${CUDA_SKIP_REASON}"
+  fi
+}
+
 printf '%s========================================================================%s\n' "$C_CYAN" "$C_RESET"
 printf '%s  sysinfo - Systemeinrichtung fuer Intel/NVIDIA unter Ubuntu%s\n' "$C_BOLD" "$C_RESET"
 printf '%s========================================================================%s\n' "$C_CYAN" "$C_RESET"
@@ -149,6 +532,24 @@ if grep -qi 'GenuineIntel' /proc/cpuinfo 2>/dev/null; then
   info "Intel-CPU erkannt: $(awk -F: '/^model name/{gsub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo)"
 fi
 
+if [[ $OPT_DRY_RUN -eq 1 ]]; then
+  info "Dry-Run: es werden keine Systemaenderungen vorgenommen."
+  if [[ $NVIDIA_PRESENT -eq 1 ]]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      info "Paketlisten werden fuer die Ermittlung aktualisiert ..."
+      apt_update || warn "apt-get update fehlgeschlagen - verwende vorhandene Paketlisten."
+    fi
+    plan_nvidia_driver
+    plan_cuda_toolkit
+    printf '\n'
+    print_nvidia_plan
+  else
+    info "Keine NVIDIA-Grafikkarte erkannt - nichts zu planen."
+  fi
+  info "Dry-Run beendet - keine Aenderungen vorgenommen."
+  exit 0
+fi
+
 # ---------------------------------------------------------------------------
 # 1. Systemaktualisierung
 # ---------------------------------------------------------------------------
@@ -170,7 +571,7 @@ ok "Systemaktualisierung abgeschlossen."
 # ---------------------------------------------------------------------------
 step "Treiberinstallation"
 info "Basiswerkzeuge und Firmware-Pakete werden installiert ..."
-PKGS=(linux-firmware fwupd nvtop pciutils dmidecode)
+PKGS=(linux-firmware fwupd nvtop pciutils dmidecode smartmontools)
 if apt-cache show ubuntu-drivers-common >/dev/null 2>&1; then
   PKGS+=(ubuntu-drivers-common)
 fi
@@ -181,39 +582,24 @@ apt_install "${PKGS[@]}"
 ok "Pakete installiert: ${PKGS[*]}"
 
 if [[ $NVIDIA_PRESENT -eq 1 ]]; then
-  if ! command -v ubuntu-drivers >/dev/null 2>&1; then
-    die "ubuntu-drivers nicht gefunden - Treiberinstallation nicht moeglich."
-  fi
-  info "Empfohlene Treiber werden ermittelt (ubuntu-drivers devices) ..."
-  ubuntu-drivers devices || true
-  info "Empfohlene Treiber werden installiert (ubuntu-drivers install) ..."
-  if ! ubuntu-drivers install; then
-    warn "ubuntu-drivers install ist fehlgeschlagen - versuche empfohlenen Treiber manuell zu installieren."
-    DRV="$(ubuntu-drivers devices 2>/dev/null | awk '/recommended/ {print $3; exit}')"
-    [[ -n "${DRV:-}" ]] || die "Kein empfohlener NVIDIA-Treiber gefunden."
-    apt_install "$DRV"
-  fi
-  ok "NVIDIA-Treiberinstallation abgeschlossen."
+  plan_nvidia_driver
 
-  # Passendes CUDA-Toolkit ermitteln und installieren
-  DRIVER_CUDA_MAX=""
-  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-    DRIVER_CUDA_MAX="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA UMD Version:[[:space:]]*\([0-9.]*\).*/\1/p' | head -n1 || true)"
+  if [[ -n "$DRIVER_PKG" ]]; then
+    info "NVIDIA-Treiber wird installiert: ${DRIVER_PKG} ..."
+    apt_install "$DRIVER_PKG"
+    ok "NVIDIA-Treiber installiert: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
+  else
+    warn "NVIDIA-Treiberinstallation uebersprungen (keine passende Treiberversion fuer die GPU-Generation)."
   fi
-  CUDA_CAND="$(LC_ALL=C apt-cache policy nvidia-cuda-toolkit 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
-  if [[ -n "${CUDA_CAND:-}" && "$CUDA_CAND" != "(none)" ]]; then
-    CUDA_VER="$(printf '%s' "$CUDA_CAND" | grep -oE '^[0-9]+\.[0-9]+' || true)"
-    if [[ -n "$DRIVER_CUDA_MAX" && -n "$CUDA_VER" ]]; then
-      info "Zum System passendes CUDA-Toolkit: ${CUDA_VER} (Ubuntu-Paket ${CUDA_CAND}; Treiber unterstuetzt bis CUDA ${DRIVER_CUDA_MAX})."
-    else
-      info "Zum System passendes CUDA-Toolkit: ${CUDA_VER:-$CUDA_CAND} (Ubuntu-Paket nvidia-cuda-toolkit)."
-    fi
-    info "CUDA-Toolkit wird installiert (nvidia-cuda-toolkit) ..."
+
+  plan_cuda_toolkit
+  if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
+    info "CUDA-Toolkit ${CUDA_VERSION} wird installiert (nvidia-cuda-toolkit ${CUDA_CAND}) ..."
     apt_install nvidia-cuda-toolkit
     CUDA_INSTALLED="$( (nvcc --version 2>/dev/null || /usr/local/cuda/bin/nvcc --version 2>/dev/null) | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
-    ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VER:-unbekannt}}"
+    ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
   else
-    warn "Kein passendes CUDA-Toolkit (nvidia-cuda-toolkit) in den Paketquellen gefunden - CUDA-Installation uebersprungen."
+    warn "CUDA-Toolkit wird nicht installiert: ${CUDA_SKIP_REASON}."
   fi
 
   if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
@@ -284,6 +670,7 @@ standard Ubuntu agetty + /bin/login stack:
 
 import datetime
 import glob
+import json
 import os
 import re
 import shutil
@@ -809,6 +1196,115 @@ def read_disk(path="/"):
     return {"total": total, "free": free}
 
 
+# ATA attribute IDs that indicate reliability problems when their raw value is non-zero
+SMART_CRITICAL_ATA_IDS = {5, 10, 183, 184, 187, 188, 196, 197, 198, 199, 201}
+
+
+def root_block_device():
+    """Block device (e.g. sda, nvme0n1) backing the root filesystem, or None."""
+    try:
+        st = os.stat("/")
+    except OSError:
+        return None
+    major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+    cur = f"/sys/dev/block/{major}:{minor}"
+    seen = set()
+    while cur:
+        try:
+            cur = os.path.realpath(cur)
+        except OSError:
+            return None
+        if cur in seen:
+            return None
+        seen.add(cur)
+        slaves_dir = os.path.join(cur, "slaves")
+        try:
+            slaves = sorted(os.listdir(slaves_dir)) if os.path.isdir(slaves_dir) else []
+        except OSError:
+            slaves = []
+        if slaves:
+            cur = os.path.join(slaves_dir, slaves[0])
+            continue
+        if os.path.exists(os.path.join(cur, "partition")):
+            cur = os.path.dirname(cur)
+        base = os.path.basename(cur)
+        if base:
+            return base
+        return None
+    return None
+
+
+def evaluate_smart(data):
+    """Classify SMART data from smartctl JSON as 'ok', 'warn' or 'fail' (or None)."""
+    if not isinstance(data, dict):
+        return None
+    passed = None
+    status = data.get("smart_status")
+    if isinstance(status, dict) and "passed" in status:
+        passed = bool(status.get("passed"))
+    if passed is False:
+        return "fail"
+
+    warn = False
+    nvme = data.get("nvme_smart_health_information_log")
+    if isinstance(nvme, dict):
+        if nvme.get("critical_warning", 0):
+            warn = True
+        if nvme.get("media_errors", 0):
+            warn = True
+        pct = nvme.get("percentage_used")
+        if isinstance(pct, (int, float)) and pct >= 90:
+            warn = True
+        spare = nvme.get("available_spare")
+        if isinstance(spare, (int, float)) and spare <= 10:
+            warn = True
+
+    ata = data.get("ata_smart_attributes")
+    if isinstance(ata, dict):
+        for attr in ata.get("table") or []:
+            if not isinstance(attr, dict):
+                continue
+            if attr.get("when_failed"):
+                warn = True
+            if attr.get("id") in SMART_CRITICAL_ATA_IDS:
+                raw = attr.get("raw")
+                raw_val = raw.get("value", 0) if isinstance(raw, dict) else raw
+                if isinstance(raw_val, (int, float)) and raw_val > 0:
+                    warn = True
+
+    if passed is True or isinstance(nvme, dict) or isinstance(ata, dict):
+        return "warn" if warn else "ok"
+    return None
+
+
+def read_smart_status():
+    """SMART state of the root block device via smartctl: 'ok'/'warn'/'fail'/None."""
+    dev = root_block_device()
+    if not dev:
+        return None
+    smartctl = shutil.which("smartctl")
+    if not smartctl:
+        for cand in ("/usr/sbin/smartctl", "/sbin/smartctl"):
+            if os.path.exists(cand):
+                smartctl = cand
+                break
+    if not smartctl:
+        return None
+    try:
+        res = subprocess.run([smartctl, "-j", "-H", "-A", f"/dev/{dev}"],
+                             capture_output=True, text=True, timeout=4)
+    except Exception:
+        return None
+    out = (res.stdout or "").strip()
+    if not out:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    return evaluate_smart(data)
+
+
 def detect_cuda_toolkit():
     """Return the installed CUDA toolkit version (e.g. "12.4") or None."""
     candidates = []
@@ -947,6 +1443,8 @@ class Collector:
         self.net_iface = default_network_interface()
         self.prev_net = None
         self.prev_net_time = None
+        self.smart_status = None
+        self.smart_time = None
 
     def read_network(self):
         if not self.net_iface:
@@ -971,6 +1469,14 @@ class Collector:
             "rx_rate": rx_rate,
             "tx_rate": tx_rate,
         }
+
+    def read_smart_cached(self):
+        """SMART status is cached for 30 s; it rarely changes between refreshes."""
+        now = time.monotonic()
+        if self.smart_time is None or now - self.smart_time >= 30.0:
+            self.smart_status = read_smart_status()
+            self.smart_time = now
+        return self.smart_status
 
     def sample(self):
         (total, idle), per_cpu = read_cpu_stat()
@@ -1019,6 +1525,7 @@ class Collector:
         m["gpus"] = read_gpus()
         m["cpu_temps"] = read_cpu_temps()
         m["disk"] = read_disk("/")
+        m["smart"] = self.read_smart_cached()
         m["net"] = self.read_network()
         return m
 
@@ -1235,6 +1742,15 @@ def build_content(m, st, text_width, compact=False):
     total_gib = disk["total"] / (1024.0 ** 3)
     free_pct = (free_gib / total_gib * 100.0) if total_gib else 0.0
     dcol = C_GOOD if free_pct >= 20.0 else (C_WARN if free_pct >= 10.0 else C_BAD)
+    smart = m.get("smart")
+    if smart == "ok":
+        smart_tokens = [("SMART OK", C_GOOD)]
+    elif smart == "warn":
+        smart_tokens = [("SMART Warnung", C_WARN)]
+    elif smart == "fail":
+        smart_tokens = [("SMART Fehler", C_BAD)]
+    else:
+        smart_tokens = [("SMART n/a", C_DIM)]
     add_row(out, "SSD (/)", [
         (f"{de(free_gib)} GiB", dcol),
         ("frei", C_VALUE),
@@ -1242,7 +1758,8 @@ def build_content(m, st, text_width, compact=False):
         (f"{de(total_gib)} GiB", C_VALUE),
         ("·", C_DIM),
         (f"{de(free_pct)} % frei", dcol),
-    ], text_width)
+        ("·", C_DIM),
+    ] + smart_tokens, text_width)
     blank()
 
     net = m.get("net")
@@ -1663,6 +2180,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
         "gpus": gpus,
         "cpu_temps": [single_temp],
         "disk": {"total": 1024 * (1024 ** 3), "free": 612 * (1024 ** 3)},
+        "smart": "ok",
         "net": {"iface": "enp4s0", "speed_mbps": 2500,
                 "rx_rate": 3.4 * 1024 * 1024, "tx_rate": 0.0},
     }
@@ -1808,7 +2326,10 @@ ok "Alle Schritte abgeschlossen."
 printf '  Kernel (laufend): %s\n' "$(uname -r)"
 printf '  Neuester Kernel:  %s\n' "$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n1 | sed 's#^.*/vmlinuz-##' || echo unbekannt)"
 if [[ $NVIDIA_PRESENT -eq 1 ]]; then
-  printf '  NVIDIA-Treiber:   %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
+  GPU_GEN_SUM="$(for a in "${GPU_ARCHES[@]}"; do arch_label "$a"; done | awk '!seen[$0]++' | paste -sd/ -)"
+  printf '  GPU-Generation:   %s\n' "${GPU_GEN_SUM:-unbekannt}"
+  printf '  NVIDIA-Treiber:   %s\n' "${DRIVER_PKG:-nicht installiert (keine kompatible Version)}"
+  printf '  Treiber aktiv:    %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
 fi
 CUDA_SUM="$( (nvcc --version 2>/dev/null || /usr/local/cuda/bin/nvcc --version 2>/dev/null) | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
 printf '  CUDA-Toolkit:     %s\n' "${CUDA_SUM:-nicht installiert}"

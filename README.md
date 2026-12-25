@@ -7,6 +7,7 @@ NVIDIA-Grafikkarten: Systemaktualisierung, Treiberinstallation, Firmwareaktualis
 Live-Infokasten vor dem Login auf `tty1`.
 
 Entwickelt und getestet auf Ubuntu 26.04 LTS (Intel Core i7-6700, NVIDIA Quadro RTX 4000).
+Unterstützte NVIDIA-Generationen: **Pascal bis Blackwell** (inkl. Tesla-/Quadro-Karten wie Tesla T10 oder Tesla P100).
 
 ## Enthaltene Aufgaben
 
@@ -16,9 +17,9 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - `apt-get update` und `apt-get full-upgrade` (noninteractive, mit Lock-Timeout für unattended-upgrades)
    - optionaler `snap refresh` und `apt autoremove`
 2. **Treiberinstallation**
-   - `linux-firmware`, `fwupd`, `nvtop`, `pciutils`, `dmidecode`, `ubuntu-drivers-common`, `intel-microcode` (falls verfügbar)
-   - NVIDIA: `ubuntu-drivers install` (empfohlener Treiber, z. B. `nvidia-driver-620-open`), mit Fallback auf den als „recommended“ markierten Treiber
-   - **CUDA-Toolkit**: passend zum System/Treiber wird das Ubuntu-Paket `nvidia-cuda-toolkit` (CUDA 12.4 unter Ubuntu 26.04; Treiber 620 unterstützt bis CUDA 13.5) ermittelt und installiert
+   - `linux-firmware`, `fwupd`, `nvtop`, `pciutils`, `dmidecode`, `smartmontools`, `ubuntu-drivers-common`, `intel-microcode` (falls verfügbar)
+   - NVIDIA: Die GPU-Generation wird erkannt und die dazu passende Treiberversion gewählt (siehe [GPU-Generation, Treiber und CUDA-Toolkit](#gpu-generation-treiber-und-cuda-toolkit)); bei Turing und neuer z. B. der empfohlene Treiber (`nvidia-driver-620-open`), bei Pascal/Volta der letzte unterstützte Branch (`nvidia-driver-580`, proprietär)
+   - **CUDA-Toolkit**: Das Ubuntu-Paket `nvidia-cuda-toolkit` (CUDA 12.4 unter Ubuntu 26.04) wird nur installiert, wenn es zur GPU-Generation und zum gewählten Treiber passt (geprüft gegen Generation, Mindest-Treiber und aktive UMD-Version); sonst wird die Installation mit Begründung übersprungen
    - Intel: nutzt den Kernel-Treiber `i915` (Firmware über `linux-firmware`)
 3. **Firmwareaktualisierung**
    - Paket-Firmware über `linux-firmware` (apt)
@@ -26,8 +27,9 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
    - Fehler bei LVFS/keinen Geräten werden abgefangen und geloggt, ohne den Lauf abzubrechen
 4. **Infokasten vor dem Login (tty1)**
    - Live-Dashboard oberhalb des echten `agetty`/`login`-Prompts, Aktualisierung jede Sekunde
-   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + PCIe-Link (z. B. `PCIe 3.0 x16`) + VRAM, CPU- und RAM-Auslastung (bei Mehr-Sockel-Systemen zusätzlich je Sockel), GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur (bei Mehr-Sockel-Systemen je Sockel Paket- und maximale Kerntemperatur), freier SSD-Speicher, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
+   - Anzeige: CPU-Typ und Bezeichnung, Arbeitsspeicher (Menge, Anzahl Module, Geschwindigkeit in MT/s), NVIDIA-Grafikkarte(n) + Treiber + CUDA-Toolkit-Version + PCIe-Link (z. B. `PCIe 3.0 x16`) + VRAM, CPU- und RAM-Auslastung (bei Mehr-Sockel-Systemen zusätzlich je Sockel), GPU- und VRAM-Auslastung (bei mehreren GPUs je GPU eine kombinierte Zeile), CPU-Kern- und GPU-Temperatur (bei Mehr-Sockel-Systemen je Sockel Paket- und maximale Kerntemperatur), freier SSD-Speicher inkl. SMART-Status, Netzwerk-Schnittstelle mit Link-Geschwindigkeit und aktueller Ein-/Ausgangsrate
    - RAM-Module werden über `dmidecode` ermittelt (Anzahl, Kapazität, DDR-Typ, konfigurierte Geschwindigkeit z. B. 2133/2666/2933/3200 MT/s); ohne `dmidecode` wird die nutzbare Gesamtmenge angezeigt
+   - **SMART-Status**: Der Zustand des Root-Datenträgers wird über `smartctl -j -H -A` (smartmontools) ermittelt und hinter `% frei` angezeigt – `SMART OK` (grün), `SMART Warnung` (gelb, z. B. kritische Attribute > 0, NVMe-Warnbits, Abnutzung ≥ 90 % oder verfügbarer Reserve ≤ 10 %) oder `SMART Fehler` (rot, Gesamtstatus fehlgeschlagen); ohne SMART-Unterstützung `SMART n/a` (grau)
    - **Multi-GPU**: alle NVIDIA-GPUs werden erkannt und einzeln dargestellt (siehe Abschnitt [Multi-GPU](#multi-gpu))
    - **Netzwerk**: nur physische Interfaces werden berücksichtigt (Schnittstelle der Default-Route; virtuelle Interfaces wie `lo`, Bridges, Bonds, `veth`, `tun` werden ignoriert); die Traffic-Raten werden relativ zur Link-Geschwindigkeit grün (< 60 %), gelb (60–85 %) oder rot (≥ 85 %) eingefärbt, bei 0 B/s blau
    - Anmeldeaufforderung unten in einer abgetrennten Zeile; während einer angemeldeten Sitzung pausiert das Dashboard und erscheint nach dem Logout wieder
@@ -60,7 +62,24 @@ sudo ./sysinfo.sh --reboot
 |---|---|
 | `--reboot` | System nach erfolgreichem Abschluss automatisch neu starten |
 | `--skip-firmware` | Firmwareaktualisierung über `fwupd`/LVFS überspringen |
+| `--dry-run` | GPU-Generation erkennen und anzeigen, welche Treiber-/CUDA-Version installiert würde – ohne Änderungen am System |
 | `-h`, `--help` | Hilfe anzeigen |
+
+### GPU-Generation, Treiber und CUDA-Toolkit
+
+Damit keine inkompatiblen Treiber- oder CUDA-Kombinationen installiert werden, erkennt `sysinfo.sh` die Generation jeder NVIDIA-GPU und wählt Treiber und CUDA-Toolkit passend aus:
+
+- **Erkennung:** Bevorzugt über `nvidia-smi --query-gpu=compute_cap` (wenn der Treiber bereits aktiv ist, z. B. `7.5` für Turing), sonst über den Chip-Codenamen aus `lspci`/`pci.ids` (z. B. `GP100`, `TU102GL`, `GA102`) und produktspezifische Namen (u. a. Tesla T10, Tesla T4, Tesla P100, Tesla V100, A100, H100, L40). Unterstützt werden Pascal, Volta, Turing, Ampere, Ada Lovelace, Hopper und Blackwell – auch als Mischbestückung.
+- **Mischbestückung:** Maßgeblich ist die älteste vorhandene Generation (z. B. RTX 4000 + P620 → Pascal begrenzt den Treiber auf Branch 580 und schließt Open-Kernel-Module aus).
+
+| GPU-Generation | Compute Capability | Treiberauswahl | CUDA-Toolkit (Ubuntu-Paket 12.4) |
+|---|---|---|---|
+| Pascal (z. B. GTX 10xx, Quadro P620, Tesla P100), Volta (V100) | 6.0–6.2, 7.0/7.2 | höchstens Branch 580, proprietär (`nvidia-driver-580`), keine Open-Module | kompatibel (Pascal/Volta werden bis CUDA 12.x unterstützt) |
+| Turing (z. B. Quadro RTX 4000, Tesla T4/T10), Ampere (RTX 30xx, RTX A…, A100), Ada (RTX 40xx, L40), Hopper (H100/H200) | 7.5, 8.0–8.9, 9.0 | aktueller/empfohlener Branch (z. B. `nvidia-driver-620-open`) | kompatibel |
+| Blackwell (RTX 50xx, B100/B200) | 10.x/12.x | aktueller/empfohlener Branch | **nicht kompatibel** – benötigt CUDA ≥ 12.8, Installation wird übersprungen |
+
+- **CUDA-Prüfung:** Das Toolkit wird nur installiert, wenn es die Generation unterstützt, der gewählte Treiber-Branch die Mindestanforderung erfüllt (CUDA 12.4 → Treiber ≥ 550; CUDA 13 → ≥ 580) und die aktive UMD-Version dazu passt. Andernfalls wird die Installation mit Begründung übersprungen.
+- **`--dry-run`:** Zeigt Erkennung und Auswahl ohne Änderungen, z. B. `sudo ./sysinfo.sh --dry-run`. Für Tests lässt sich die Generation per Umgebungsvariable überschreiben: `SYSINFO_TEST_GPU_ARCH=pascal sudo ./sysinfo.sh --dry-run` oder `SYSINFO_TEST_GPU_ARCH="turing,pascal"`.
 
 ## Infokasten im Detail
 
@@ -75,7 +94,7 @@ Ablauf:
 - Nach Abschluss des Bootvorgangs übernimmt das Dashboard `tty1`, zeichnet den Kasten und setzt die Anmeldeaufforderung auf die reservierte Zeile. Der echte `agetty`/`login`-Prozess bleibt aktiv und liest Benutzername/Passwort.
 - Während der Benutzername- oder Passwortabfrage werden die dynamischen Werte jede Sekunde per Cursor-Save/Restore aktualisiert, ohne die Eingabe zu stören.
 - Während einer angemeldeten Sitzung zeichnet das Dashboard nicht; nach dem Logout erscheint es erneut.
-- Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU bzw. Grafikkarten mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD, Netzwerk), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
+- Layout: Kasten (CPU, Arbeitsspeicher-Module, GPU bzw. Grafikkarten mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen, Temperaturen, SSD inkl. SMART-Status, Netzwerk), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
 - Statuszeile im Kasten: `Stand <Wochentag> <Datum> <Uhrzeit> <Zeitzone> · Aktualisierung alle 1 s`, z. B. `Stand Fr 25.12.2026 13:15:26 UTC · Aktualisierung alle 1 s` (Zeitzone des Systems, z. B. `UTC`, `CET`/`CEST`).
 
 ### Multi-GPU
