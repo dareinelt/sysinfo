@@ -1682,6 +1682,7 @@ class Collector:
         self.prev_cpu, self.prev_per_cpu = read_cpu_stat()
         self.cpu_packages = read_cpu_packages()
         self.static = cpu_static_info()
+        self.static["kernel"] = os.uname().release
         self.static["hostname"] = socket.gethostname()
         self.static["prompt"] = f"{self.static['hostname']} login: "
         self.static["cuda"] = detect_cuda_toolkit()
@@ -1886,6 +1887,9 @@ def build_content(m, st, text_width, compact=False):
         add_row(out, "Prozessor", plain_tokens(st["model"], C_VALUE), text_width)
         info = f"{st['cores']} Kerne / {st['threads']} Threads · {st['codename']}"
     add_row(out, "", plain_tokens(info, C_DIM), text_width)
+    blank()
+
+    add_row(out, "Kernel", plain_tokens(st.get("kernel") or "n/a", C_VALUE), text_width)
     blank()
 
     add_row(out, "Arbeitsspeicher", ram_info_tokens(st), text_width)
@@ -2406,6 +2410,7 @@ def mock_demo_view(rows=30, cols=100, variant="same"):
         "threads": 8,
         "codename": "Coffee Lake",
         "sockets": [{"id": 0, "model": cpu_model, "cores": 4, "threads": 8}],
+        "kernel": "7.0.0-56-generic",
         "hostname": hostname,
         "prompt": f"{hostname} login: ",
         "cuda": "12.4",
