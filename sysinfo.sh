@@ -16,6 +16,9 @@ readonly DASHBOARD_BIN="/usr/local/bin/prelogin-dashboard.py"
 readonly DASHBOARD_UNIT="/etc/systemd/system/prelogin-dashboard.service"
 readonly GETTY_DROPIN_DIR="/etc/systemd/system/getty@tty1.service.d"
 readonly GETTY_DROPIN="${GETTY_DROPIN_DIR}/prelogin.conf"
+readonly KERNEL_CHECK_BIN="/usr/local/bin/sysinfo-kernel-check"
+readonly KERNEL_CHECK_SERVICE="/etc/systemd/system/sysinfo-kernel-check.service"
+readonly KERNEL_CHECK_TIMER="/etc/systemd/system/sysinfo-kernel-check.timer"
 
 OPT_REBOOT=0
 OPT_SKIP_FIRMWARE=0
@@ -873,6 +876,7 @@ LABEL_W = 16
 CREDIT = "sysinfo by Daniel-André Reinelt"
 TTY_PATH = "/dev/tty1"
 DEFAULT_SIZE = (24, 80)
+KERNEL_CHECK_STATE = "/var/lib/sysinfo/kernel-check.json"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -886,6 +890,7 @@ C_GOOD = "\x1b[92m"
 C_WARN = "\x1b[93m"
 C_BAD = "\x1b[91m"
 C_BLUE = "\x1b[94m"
+C_ORANGE = "\x1b[33m"
 
 CODENAMES = {
     25: "Westmere", 26: "Nehalem", 30: "Nehalem", 37: "Westmere", 44: "Westmere",
@@ -1304,6 +1309,25 @@ def read_uptime():
             return float(f.read().split()[0])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def kernel_release_tuple(release):
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)-(\d+)", release or "")
+    if not match:
+        return None
+    return tuple(int(x) for x in match.groups())
+
+
+def read_kernel_newer(running):
+    """True when the daily kernel check found a newer kernel than the running one."""
+    try:
+        with open(KERNEL_CHECK_STATE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return False
+    newest = kernel_release_tuple(state.get("newest"))
+    current = kernel_release_tuple(running)
+    return bool(newest and current and newest > current)
 
 
 def fmt_uptime(seconds):
@@ -1860,6 +1884,7 @@ class Collector:
         m["smart"] = self.read_smart_cached()
         m["net"] = self.read_network()
         m["uptime"] = read_uptime()
+        m["kernel_newer"] = read_kernel_newer(self.static.get("kernel", ""))
         return m
 
 
@@ -1975,7 +2000,10 @@ def build_content(m, st, text_width, compact=False):
     add_row(out, "", plain_tokens(info, C_DIM), text_width)
     blank()
 
-    add_row(out, "Kernel", plain_tokens(st.get("kernel") or "n/a", C_VALUE), text_width)
+    kernel_tokens = [(st.get("kernel") or "n/a", C_VALUE)]
+    if m.get("kernel_newer"):
+        kernel_tokens.append(("▲", C_ORANGE))
+    add_row(out, "Kernel", kernel_tokens, text_width)
     blank()
 
     add_row(out, "Arbeitsspeicher", ram_info_tokens(st), text_width)
@@ -2723,6 +2751,212 @@ TTYVHangup=no
 DROPIN_EOF
 chmod 0644 "$GETTY_DROPIN"
 
+info "Kernel-Check wird installiert: ${KERNEL_CHECK_BIN}"
+cat > "$KERNEL_CHECK_BIN" <<'KERNEL_CHECK_EOF'
+#!/usr/bin/env python3
+"""Taeglicher Kernel-Check fuer den sysinfo-Infokasten.
+
+Laeuft ueber systemd-Timer taeglich um 01:00 Uhr (Systemzeit), aktualisiert die
+APT-Paketlisten und ermittelt die neueste Kernel-Version, die fuer die
+installierten Kernel-Metapakete (z. B. linux-generic, linux-image-generic)
+verfuegbar ist - zusaetzlich bereits unter /boot installierte Kernel. Das
+Ergebnis wird als JSON in /var/lib/sysinfo/kernel-check.json abgelegt; der
+Infokasten zeigt ein oranges Warndreieck neben der Kernel-Version, sobald die
+dort gespeicherte Version neuer als der laufende Kernel ist.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+STATE_DIR = "/var/lib/sysinfo"
+STATE_FILE = os.path.join(STATE_DIR, "kernel-check.json")
+ENV = dict(os.environ, LC_ALL="C")
+
+RELEASE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-(\d+)(?:-[A-Za-z0-9_.+-]+)?$")
+PKG_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-(\d+)")
+META_RE = re.compile(
+    r"^linux-(?:image-)?(?:generic|virtual|lowlatency|kvm|oem|raspi|realtime|aws|azure|gcp|oracle)"
+    r"(?:-(?:hwe-)?[0-9]+(?:\.[0-9]+)*(?:-edge)?)?$"
+)
+
+
+def run(cmd, timeout=300):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=ENV)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def kernel_tuple(text):
+    """Vergleichbare Kernelversion (major, minor, patch, abi) aus Release/Paketversion."""
+    if not text:
+        return None
+    match = RELEASE_RE.match(text.strip()) or PKG_VER_RE.match(text.strip())
+    if not match:
+        return None
+    return tuple(int(x) for x in match.groups()[:4])
+
+
+def flavor_of(release):
+    parts = release.split("-")
+    return parts[-1] if len(parts) > 1 else ""
+
+
+def installed_meta_packages():
+    rc, out, _ = run(["dpkg-query", "-W", "-f=${Package} ${Status}\n", "linux-*"], timeout=30)
+    names = []
+    if rc != 0:
+        return names
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or not line.endswith("install ok installed"):
+            continue
+        name = line.split(" ", 1)[0]
+        if META_RE.match(name):
+            names.append(name)
+    return sorted(set(names))
+
+
+def apt_candidates(packages):
+    """Candidate versions {pkg: version} for the given packages."""
+    if not packages:
+        return {}
+    rc, out, _ = run(["apt-cache", "policy"] + packages, timeout=60)
+    if rc != 0:
+        return {}
+    result = {}
+    current = None
+    for line in out.splitlines():
+        stripped = line.strip()
+        if line and not line[0].isspace() and stripped.endswith(":"):
+            current = stripped[:-1]
+            continue
+        if current and stripped.startswith("Candidate:"):
+            value = stripped.split(":", 1)[1].strip()
+            if value and value != "(none)":
+                result[current] = value
+    return result
+
+
+def boot_kernels():
+    kernels = []
+    try:
+        entries = os.listdir("/boot")
+    except OSError:
+        return kernels
+    for entry in entries:
+        if entry.startswith("vmlinuz-"):
+            kernels.append(entry[len("vmlinuz-"):])
+    return sorted(kernels)
+
+
+def main():
+    skip_update = "--skip-update" in sys.argv[1:]
+    running = os.uname().release
+    flavor = flavor_of(running)
+    notes = []
+
+    if not skip_update:
+        rc, _, err = run(["apt-get", "-o", "DPkg::Lock::Timeout=300", "update", "-qq"], timeout=600)
+        if rc != 0:
+            last = err.strip().splitlines()[-1] if err.strip() else "unbekannter Fehler"
+            notes.append(f"apt-get update fehlgeschlagen: {last}")
+
+    releases = {}
+    candidates = apt_candidates(installed_meta_packages())
+    for pkg, version in sorted(candidates.items()):
+        kt = kernel_tuple(version)
+        if kt is None:
+            continue
+        suffix = f"-{flavor}" if flavor else ""
+        releases[f"apt:{pkg}"] = f"{kt[0]}.{kt[1]}.{kt[2]}-{kt[3]}{suffix}"
+
+    boots = boot_kernels()
+    for release in boots:
+        if kernel_tuple(release):
+            releases[f"boot:{release}"] = release
+
+    running_tuple = kernel_tuple(running)
+    best_source = "running"
+    best_release = running
+    best_tuple = running_tuple
+    for source, release in releases.items():
+        kt = kernel_tuple(release)
+        if kt is not None and (best_tuple is None or kt > best_tuple):
+            best_tuple = kt
+            best_release = release
+            best_source = source
+
+    newer = bool(best_tuple and running_tuple and best_tuple > running_tuple)
+    state = {
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "running": running,
+        "newest": best_release,
+        "newer": newer,
+        "source": best_source,
+        "apt_candidates": candidates,
+        "boot_kernels": boots,
+        "notes": notes,
+    }
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        sys.stderr.write(f"kernel-check: Zustand konnte nicht geschrieben werden: {exc}\n")
+        return 1
+
+    print(f"kernel-check: laufend={running} neueste={best_release} neuer={newer} quelle={best_source}")
+    for note in notes:
+        print(f"kernel-check: {note}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+KERNEL_CHECK_EOF
+chmod 0755 "$KERNEL_CHECK_BIN"
+python3 -m py_compile "$KERNEL_CHECK_BIN"
+
+info "Kernel-Check-Timer (taeglich 01:00) wird installiert: ${KERNEL_CHECK_TIMER}"
+cat > "$KERNEL_CHECK_SERVICE" <<'KERNEL_SERVICE_EOF'
+[Unit]
+Description=Daily kernel version check (sysinfo)
+Documentation=man:systemd.timer(5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sysinfo-kernel-check
+KERNEL_SERVICE_EOF
+chmod 0644 "$KERNEL_CHECK_SERVICE"
+
+cat > "$KERNEL_CHECK_TIMER" <<'KERNEL_TIMER_EOF'
+[Unit]
+Description=Daily kernel version check at 01:00 (sysinfo)
+
+[Timer]
+OnCalendar=*-*-* 01:00:00
+Persistent=true
+Unit=sysinfo-kernel-check.service
+
+[Install]
+WantedBy=timers.target
+KERNEL_TIMER_EOF
+chmod 0644 "$KERNEL_CHECK_TIMER"
+
 # Falls getty@tty1 frueher maskiert wurde, Maskierung entfernen
 if [[ -e /etc/systemd/system/getty@tty1.service || -L /etc/systemd/system/getty@tty1.service ]]; then
   rm -f /etc/systemd/system/getty@tty1.service
@@ -2731,6 +2965,7 @@ systemctl unmask getty@tty1.service >/dev/null 2>&1 || true
 systemctl daemon-reload
 systemctl enable getty@tty1.service >/dev/null
 systemctl enable prelogin-dashboard.service >/dev/null
+systemctl enable --now sysinfo-kernel-check.timer >/dev/null 2>&1 || true
 
 info "Getty und Dashboard werden neu gestartet ..."
 best_effort "getty@tty1 Neustart" systemctl restart getty@tty1.service
@@ -2744,6 +2979,14 @@ if systemctl is-active --quiet prelogin-dashboard.service; then
   fi
 else
   warn "prelogin-dashboard.service ist nicht aktiv - bitte 'systemctl status prelogin-dashboard.service' pruefen."
+fi
+
+info "Kernel-Check wird ausgefuehrt ..."
+if systemctl start sysinfo-kernel-check.service; then
+  KC_INFO="$(python3 -c 'import json; s=json.load(open("/var/lib/sysinfo/kernel-check.json")); print(s.get("newest","?"), "(neuer Kernel verfuegbar)" if s.get("newer") else "(aktuell)")' 2>/dev/null || true)"
+  ok "Kernel-Check: ${KC_INFO:-Statusdatei geschrieben} - naechster Lauf: $(systemctl show sysinfo-kernel-check.timer -p NextElapseUSecRealtime --value 2>/dev/null || echo unbekannt)"
+else
+  warn "Kernel-Check konnte nicht ausgefuehrt werden - der Timer bleibt aktiv."
 fi
 ok "Infokasten vor dem Login installiert."
 
@@ -2763,6 +3006,7 @@ fi
 CUDA_SUM="$(detect_installed_cuda_version || true)"
 printf '  CUDA-Toolkit:     %s\n' "${CUDA_SUM:-nicht installiert}"
 printf '  Dashboard:        %s\n' "$(systemctl is-active prelogin-dashboard.service 2>/dev/null || true)"
+printf '  Kernel-Check:     %s (taeglich 01:00)\n' "$(systemctl is-active sysinfo-kernel-check.timer 2>/dev/null || true)"
 printf '  Logdatei:         %s\n' "$LOG_FILE"
 if [[ -f /var/run/reboot-required ]]; then
   REBOOT_RECOMMENDED=1

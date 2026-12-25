@@ -90,6 +90,9 @@ Das Skript installiert:
 - `/usr/local/bin/prelogin-dashboard.py` – Dashboard (Python 3, nur Standardbibliothek)
 - `/etc/systemd/system/prelogin-dashboard.service` – systemd-Service
 - `/etc/systemd/system/getty@tty1.service.d/prelogin.conf` – Drop-in für `getty@tty1` (u. a. `--issue-file=/dev/null`, `TTYVTDisallocate=no`, `TTYVHangup=no`)
+- `/usr/local/bin/sysinfo-kernel-check` – täglicher Kernel-Check (Python 3)
+- `/etc/systemd/system/sysinfo-kernel-check.service` und `/etc/systemd/system/sysinfo-kernel-check.timer` – Oneshot-Service und Timer (`OnCalendar=*-*-* 01:00:00`, `Persistent=true`)
+- `/var/lib/sysinfo/kernel-check.json` – Ergebnis des letzten Kernel-Checks
 
 Erweiterungen anderer Installer (eigene Drop-ins, Wrapper-Skripte, angepasste Unit) bleiben bei einem Update unangetastet, siehe [Erweiterungen anderer Installer](#erweiterungen-anderer-installer).
 
@@ -101,6 +104,17 @@ Ablauf:
 - Layout: Kasten (CPU, Kernel-Version z. B. `Kernel 7.0.0-56-generic`, Arbeitsspeicher-Module, GPU bzw. Grafikkarten mit `Treiber … · CUDA … · … GiB VRAM`, Auslastungen inkl. Leistungsaufnahme in Watt z. B. `CPU-Auslastung … 34,6 W` und `GPU-Auslastung … 9,8 W`, Temperaturen, SSD inkl. SMART-Status, Netzwerk, nach einer Leerzeile die Systemlaufzeit z. B. `Laufzeit 5 Tage · 7 Std. · 23 Min.`), darunter zentriert `sysinfo by Daniel-André Reinelt`, darunter eine Trennlinie und ganz unten die Anmeldeaufforderung.
 - Statuszeile im Kasten: `Stand <Wochentag> <Datum> <Uhrzeit> <Zeitzone> · Aktualisierung alle 1 s`, z. B. `Stand Fr 25.12.2026 13:15:26 UTC · Aktualisierung alle 1 s` (Zeitzone des Systems, z. B. `UTC`, `CET`/`CEST`).
 - **Leistungsaufnahme:** Die CPU-Paketleistung wird über Intel RAPL (`/sys/class/powercap/intel-rapl:*/energy_uj`, Differenz der Energiezähler pro Zeitintervall) ermittelt und bei Mehr-Sockel-Systemen je Sockel und gesamt angezeigt. Die GPU-Leistung kommt aus `nvidia-smi --query-gpu=power.draw`. Ist eine Quelle nicht verfügbar, steht dort `n/a`.
+- **Kernel-Warnung:** Ist ein neuerer Kernel verfügbar oder bereits installiert als der laufende, erscheint neben der Kernel-Version ein oranges Warndreieck (`Kernel 7.0.0-56-generic ▲`), siehe [Täglicher Kernel-Check](#täglicher-kernel-check).
+
+### Täglicher Kernel-Check
+
+Ein systemd-Timer (`sysinfo-kernel-check.timer`, `OnCalendar=*-*-* 01:00:00`, `Persistent=true`) startet täglich um 01:00 Uhr (Systemzeitzone) den Oneshot-Service `sysinfo-kernel-check.service`. Das Skript `/usr/local/bin/sysinfo-kernel-check`:
+
+- aktualisiert die APT-Paketlisten (`apt-get update -qq`),
+- ermittelt die neueste Kernel-Version aus den Kandidaten der installierten Kernel-Metapakete (z. B. `linux-generic`, `linux-image-generic`, auch `…-hwe-…`-Metapakete) sowie aus den unter `/boot` installierten Kerneln (`vmlinuz-*`),
+- vergleicht sie mit dem laufenden Kernel (`uname -r`) und speichert das Ergebnis in `/var/lib/sysinfo/kernel-check.json` (`newest`, `newer`, `checked_at`, …).
+
+Ist laut Statusdatei ein neuerer Kernel vorhanden als der laufende (z. B. `7.0.0-57-generic` gegenüber `7.0.0-56-generic`), zeigt das Dashboard neben der Kernel-Version ein oranges Warndreieck an: `Kernel 7.0.0-56-generic ▲` (ANSI-Farbe 33, auf dem Framebuffer `#ffc706`). Nach einem Neustart in den neueren Kernel verschwindet das Dreieck automatisch, da das Dashboard die gespeicherte Version mit dem jeweils laufenden Kernel vergleicht. Beim Ausführen von `sysinfo.sh` wird der Check einmal sofort ausgeführt; für manuelle Läufe ohne Paketlisten-Update gibt es `/usr/local/bin/sysinfo-kernel-check --skip-update`.
 
 ### Erweiterungen anderer Installer
 
@@ -150,11 +164,15 @@ Das Worst-Case-Beispiel zeigt die maximale gleichzeitige Auslastung des Kastens:
 ### Deaktivieren / Entfernen
 
 ```bash
-sudo systemctl disable --now prelogin-dashboard.service
+sudo systemctl disable --now prelogin-dashboard.service sysinfo-kernel-check.timer
 sudo rm -f /etc/systemd/system/prelogin-dashboard.service \
            /etc/systemd/system/getty@tty1.service.d/prelogin.conf \
-           /usr/local/bin/prelogin-dashboard.py
-sudo rmdir --ignore-fail-on-non-empty /etc/systemd/system/getty@tty1.service.d
+           /usr/local/bin/prelogin-dashboard.py \
+           /usr/local/bin/sysinfo-kernel-check \
+           /etc/systemd/system/sysinfo-kernel-check.service \
+           /etc/systemd/system/sysinfo-kernel-check.timer \
+           /var/lib/sysinfo/kernel-check.json
+sudo rmdir --ignore-fail-on-non-empty /var/lib/sysinfo /etc/systemd/system/getty@tty1.service.d
 sudo systemctl daemon-reload
 sudo systemctl restart getty@tty1.service
 ```
