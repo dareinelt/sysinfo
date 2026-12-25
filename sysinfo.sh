@@ -32,6 +32,8 @@ DRIVER_PKG=""
 DRIVER_BRANCH=""
 CUDA_TOOLKIT_OK=0
 CUDA_VERSION=""
+CUDA_TOOLKIT_PKG=""
+CUDA_SOURCE=""
 CUDA_CAND=""
 CUDA_SKIP_REASON=""
 
@@ -261,9 +263,125 @@ cuda_min_driver_major() {
     if (( minor <= 0 )); then echo 525
     elif (( minor == 1 )); then echo 530
     elif (( minor <= 3 )); then echo 535
-    else echo 550; fi
+    elif (( minor <= 5 )); then echo 550
+    elif (( minor <= 7 )); then echo 560
+    elif (( minor == 8 )); then echo 570
+    else echo 575; fi
   elif (( major == 11 )); then echo 450
   else echo 0; fi
+}
+
+readonly NVIDIA_CUDA_REPO_BASE="https://developer.download.nvidia.com/compute/cuda/repos"
+
+nvidia_cuda_suite() {
+  # Ubuntu-Suite-Verzeichnis im NVIDIA-CUDA-Repo, z. B. 26.04 -> ubuntu2604
+  local ver
+  ver="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_ID:-}" || true)"
+  ver="${ver//./}"
+  if [[ -n "$ver" ]]; then echo "ubuntu${ver}"; fi
+}
+
+list_nvidia_repo_cuda_toolkits() {
+  # Listet "version package" fuer alle cuda-toolkit-<M>-<m> aus dem NVIDIA-Repo
+  # (hoechste Version zuletzt). Aendert nichts am System (reiner HTTP-Abruf).
+  local suite url
+  suite="$(nvidia_cuda_suite)"
+  [[ -n "$suite" ]] || return 0
+  url="${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/Packages.gz"
+  curl -fsSL --max-time 60 "$url" 2>/dev/null | gzip -dc 2>/dev/null | \
+    awk '/^Package: cuda-toolkit-[0-9]+-[0-9]+$/ {
+           pkg=$2; sub(/^cuda-toolkit-/, "", pkg); gsub(/-/, ".", pkg);
+           print pkg, $2
+         }' | sort -u -k1,1V || true
+}
+
+ensure_nvidia_cuda_repo() {
+  # Richtet das offizielle NVIDIA-CUDA-Repository (keyring + apt-Quelle) ein.
+  local suite tmpdeb
+  suite="$(nvidia_cuda_suite)"
+  [[ -n "$suite" ]] || { warn "Ubuntu-Version nicht ermittelbar - NVIDIA-CUDA-Repo kann nicht eingerichtet werden."; return 1; }
+  if compgen -G "/etc/apt/sources.list.d/cuda-*.list" >/dev/null 2>&1 || \
+     compgen -G "/etc/apt/sources.list.d/cuda-*.sources" >/dev/null 2>&1; then
+    info "NVIDIA-CUDA-Repository ist bereits eingerichtet."
+    return 0
+  fi
+  info "NVIDIA-CUDA-Repository wird eingerichtet (${suite}) ..."
+  tmpdeb="/var/tmp/cuda-keyring.deb"
+  if ! curl -fsSL --max-time 60 -o "$tmpdeb" \
+      "${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/cuda-keyring_1.1-1_all.deb"; then
+    warn "cuda-keyring konnte nicht von ${NVIDIA_CUDA_REPO_BASE} geladen werden."
+    rm -f "$tmpdeb"
+    return 1
+  fi
+  if ! dpkg -i "$tmpdeb" >/dev/null 2>&1; then
+    warn "cuda-keyring konnte nicht installiert werden."
+    rm -f "$tmpdeb"
+    return 1
+  fi
+  rm -f "$tmpdeb"
+  apt_update || true
+  return 0
+}
+
+detect_installed_cuda_version() {
+  # Ermittelt die hoechste installierte nvcc-Version (Ubuntu-Paket oder NVIDIA-Repo).
+  local candidates=() versions=() f c v
+  if command -v nvcc >/dev/null 2>&1; then candidates+=("$(command -v nvcc)"); fi
+  if [[ -x /usr/local/cuda/bin/nvcc ]]; then candidates+=(/usr/local/cuda/bin/nvcc); fi
+  for f in /usr/local/cuda-*/bin/nvcc; do
+    if [[ -x "$f" ]]; then candidates+=("$f"); fi
+  done
+  for c in "${candidates[@]}"; do
+    v="$("$c" --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
+    if [[ -n "$v" ]]; then versions+=("$v"); fi
+  done
+  if [[ ${#versions[@]} -gt 0 ]]; then
+    printf '%s\n' "${versions[@]}" | sort -V | tail -n1
+  fi
+}
+
+provision_nvidia_cuda_env() {
+  # Macht ein aus dem NVIDIA-Repository installiertes Toolkit systemweit nutzbar:
+  # /usr/local/cuda -> /usr/local/cuda-<version>, PATH/LD_LIBRARY_PATH fuer Login-Shells.
+  local ver="${1:-}" root
+  [[ -n "$ver" ]] || return 0
+  root="/usr/local/cuda-${ver}"
+  if [[ ! -d "$root" ]]; then
+    # Fallback: passendes Verzeichnis suchen (z.B. 13.5 vs. 13.5.0)
+    root="$(ls -d /usr/local/cuda-${ver}* 2>/dev/null | sort -V | tail -n1 || true)"
+  fi
+  if [[ -z "$root" || ! -d "$root/bin" ]]; then
+    warn "CUDA-Installationsverzeichnis fuer ${ver} nicht gefunden - PATH nicht angepasst."
+    return 0
+  fi
+  if [[ ! -e /usr/local/cuda || -L /usr/local/cuda ]]; then
+    ln -sfn "$root" /usr/local/cuda
+  fi
+  if [[ -d /etc/profile.d ]]; then
+    {
+      printf '# CUDA Toolkit %s (NVIDIA-CUDA-Repository)\n' "$ver"
+      printf 'if [ -d "%s/bin" ]; then\n' "$root"
+      printf '  case ":$PATH:" in\n'
+      printf '    *":%s/bin:"*) ;;\n' "$root"
+      printf '    *) PATH="%s/bin:$PATH" ;;\n' "$root"
+      printf '  esac\n'
+      printf '  export PATH\n'
+      printf 'fi\n'
+      printf 'if [ -d "%s/lib64" ]; then\n' "$root"
+      printf '  case ":${LD_LIBRARY_PATH:-}:" in\n'
+      printf '    *":%s/lib64:"*) ;;\n' "$root"
+      printf '    *) LD_LIBRARY_PATH="%s/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;\n' "$root"
+      printf '  esac\n'
+      printf '  export LD_LIBRARY_PATH\n'
+      printf 'fi\n'
+    } > /etc/profile.d/cuda.sh
+    chmod 644 /etc/profile.d/cuda.sh
+  fi
+  if [[ -d /etc/ld.so.conf.d ]]; then
+    printf '%s/lib64\n' "$root" > /etc/ld.so.conf.d/cuda.conf
+    ldconfig || true
+  fi
+  ok "CUDA-Umgebung eingerichtet: ${root}/bin im PATH (/etc/profile.d/cuda.sh), /usr/local/cuda -> ${root}"
 }
 
 detect_nvidia_gpus() {
@@ -438,60 +556,98 @@ plan_nvidia_driver() {
 }
 
 plan_cuda_toolkit() {
-  # Prueft, ob das verfuegbare nvidia-cuda-toolkit zur GPU-Generation und zum
-  # gewaehlten Treiber passt. Setzt CUDA_TOOLKIT_OK (1/0) und CUDA_SKIP_REASON.
+  # Ermittelt fuer die erkannten GPU-Generationen das AKTUELLSTE kompatible
+  # CUDA-Toolkit. Kandidaten sind das Ubuntu-Paket nvidia-cuda-toolkit und die
+  # cuda-toolkit-<M>-<m> Pakete aus dem offiziellen NVIDIA-CUDA-Repository.
+  # Geprueft wird gegen GPU-Generation, Treiber-Branch und aktive UMD-Version.
+  # Setzt CUDA_TOOLKIT_OK (1/0), CUDA_VERSION, CUDA_TOOLKIT_PKG, CUDA_SOURCE,
+  # CUDA_CAND und CUDA_SKIP_REASON.
   CUDA_TOOLKIT_OK=0
   CUDA_VERSION=""
+  CUDA_TOOLKIT_PKG=""
+  CUDA_SOURCE=""
   CUDA_CAND=""
   CUDA_SKIP_REASON=""
 
-  CUDA_CAND="$(LC_ALL=C apt-cache policy nvidia-cuda-toolkit 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
-  if [[ -z "$CUDA_CAND" || "$CUDA_CAND" == "(none)" ]]; then
-    CUDA_SKIP_REASON="Kein CUDA-Toolkit (nvidia-cuda-toolkit) in den Paketquellen gefunden"
-    return 0
-  fi
-  CUDA_VERSION="$(printf '%s' "$CUDA_CAND" | grep -oE '^[0-9]+\.[0-9]+' || true)"
-  if [[ -z "$CUDA_VERSION" ]]; then
-    CUDA_SKIP_REASON="CUDA-Paketversion nicht ermittelbar (${CUDA_CAND})"
-    return 0
-  fi
-
-  # 1) Unterstuetzung der GPU-Generation durch das Toolkit
-  local arch
-  for arch in "${GPU_ARCHES[@]}"; do
-    if ! arch_cuda_ok "$arch" "$CUDA_VERSION"; then
-      case "$arch" in
-        blackwell) CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} unterstuetzt Blackwell nicht (benoetigt CUDA >= 12.8)" ;;
-        pascal|volta|maxwell) CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} unterstuetzt ${arch_label "$arch"} nicht (CUDA 13 hat die Unterstuetzung entfernt; max. CUDA 12.x)" ;;
-        *) CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} unterstuetzt ${arch_label "$arch"} nicht" ;;
-      esac
-      return 0
-    fi
-  done
-
-  # 2) Treiberanforderung des Toolkits
-  if [[ -z "${DRIVER_BRANCH:-}" ]]; then
-    CUDA_SKIP_REASON="Kein passender NVIDIA-Treiber ausgewaehlt - CUDA-Toolkit wird nicht installiert"
-    return 0
-  fi
-  local min_drv
-  min_drv="$(cuda_min_driver_major "$CUDA_VERSION")"
-  if (( DRIVER_BRANCH < min_drv )); then
-    CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} benoetigt NVIDIA-Treiber >= ${min_drv}, ausgewaehlt ist Branch ${DRIVER_BRANCH}"
-    return 0
-  fi
-
-  # 3) Bei aktivem Treiber zusaetzlich die maximal unterstuetzte CUDA-Version pruefen
+  # Maximal vom aktiven Treiber unterstuetzte CUDA-Version (falls Treiber laeuft)
+  local umd=""
   if command -v nvidia-smi >/dev/null 2>&1; then
-    local umd=""
     umd="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA UMD Version:[[:space:]]*\([0-9.]*\).*/\1/p' | head -n1 || true)"
-    if [[ -n "$umd" ]] && ! ver_ge "$umd" "$CUDA_VERSION"; then
-      CUDA_SKIP_REASON="CUDA ${CUDA_VERSION} ist neuer als die vom aktiven Treiber unterstuetzte CUDA-Version ${umd}"
-      return 0
+  fi
+
+  # Kandidaten sammeln: "version source package"
+  local -a cands=()
+  local ubuntu_cand="" ubuntu_ver="" ver pkg
+  ubuntu_cand="$(LC_ALL=C apt-cache policy nvidia-cuda-toolkit 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+  if [[ -n "$ubuntu_cand" && "$ubuntu_cand" != "(none)" ]]; then
+    ubuntu_ver="$(printf '%s' "$ubuntu_cand" | grep -oE '^[0-9]+\.[0-9]+' || true)"
+    if [[ -n "$ubuntu_ver" ]]; then
+      cands+=("${ubuntu_ver} ubuntu nvidia-cuda-toolkit")
     fi
   fi
 
-  CUDA_TOOLKIT_OK=1
+  local repo_candidates=""
+  repo_candidates="$(list_nvidia_repo_cuda_toolkits || true)"
+  if [[ -n "$repo_candidates" ]]; then
+    while read -r ver pkg; do
+      if [[ -n "$ver" && -n "$pkg" ]]; then
+        cands+=("${ver} nvidia-repo ${pkg}")
+      fi
+    done <<< "$repo_candidates"
+  fi
+
+  if [[ ${#cands[@]} -eq 0 ]]; then
+    CUDA_SKIP_REASON="Keine CUDA-Toolkit-Pakete in Ubuntu- oder NVIDIA-Paketquellen gefunden"
+    return 0
+  fi
+
+  # Hoechste kompatible Version gewinnt (Versionen absteigend sortiert)
+  local line rest src min_drv ok arch best_ver="" best_pkg="" best_src=""
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    ver="${line%% *}"
+    rest="${line#* }"
+    src="${rest%% *}"
+    pkg="${rest#* }"
+    [[ -n "$ver" && -n "$pkg" ]] || continue
+
+    # 1) Unterstuetzung aller erkannten GPU-Generationen
+    ok=1
+    for arch in "${GPU_ARCHES[@]}"; do
+      if ! arch_cuda_ok "$arch" "$ver"; then ok=0; fi
+    done
+    if (( ok == 0 )); then continue; fi
+
+    # 2) Treiber-Anforderung des Toolkits
+    if [[ -z "${DRIVER_BRANCH:-}" ]]; then continue; fi
+    min_drv="$(cuda_min_driver_major "$ver")"
+    if (( DRIVER_BRANCH < min_drv )); then continue; fi
+
+    # 3) Aktive UMD-Version des Treibers
+    if [[ -n "$umd" ]] && ! ver_ge "$umd" "$ver"; then continue; fi
+
+    best_ver="$ver"
+    best_pkg="$pkg"
+    best_src="$src"
+    break
+  done < <(printf '%s\n' "${cands[@]}" | sort -k1,1Vr)
+
+  if [[ -n "$best_ver" ]]; then
+    CUDA_VERSION="$best_ver"
+    CUDA_TOOLKIT_PKG="$best_pkg"
+    CUDA_SOURCE="$best_src"
+    if [[ "$best_src" == "nvidia-repo" ]]; then
+      CUDA_CAND="${best_pkg} (NVIDIA-Repo)"
+    else
+      CUDA_CAND="$ubuntu_cand"
+    fi
+    CUDA_TOOLKIT_OK=1
+  else
+    local arch_names="" avail=""
+    for arch in "${GPU_ARCHES[@]}"; do arch_names+="${arch_names:+/}$(arch_label "$arch")"; done
+    avail="$(printf '%s\n' "${cands[@]}" | awk '{print $1}' | sort -uV | paste -sd/ -)"
+    CUDA_SKIP_REASON="Kein CUDA-Toolkit ist mit allen GPUs (${arch_names}) und Treiber Branch ${DRIVER_BRANCH:-?} kompatibel (Blackwell >= 12.8, Pascal/Volta <= 12.x, aktive UMD ${umd:-unbekannt}; verfuegbar: ${avail})"
+  fi
   return 0
 }
 
@@ -502,7 +658,11 @@ print_nvidia_plan() {
     warn "Treiber: keine kompatible Version in den Paketquellen (max. Branch ${MAX_DRIVER_BRANCH})"
   fi
   if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
-    ok "CUDA-Toolkit: ${CUDA_VERSION} (nvidia-cuda-toolkit ${CUDA_CAND}) - kompatibel"
+    if [[ "$CUDA_SOURCE" == "nvidia-repo" ]]; then
+      ok "CUDA-Toolkit: ${CUDA_VERSION} (${CUDA_TOOLKIT_PKG} aus dem NVIDIA-CUDA-Repository) - kompatibel"
+    else
+      ok "CUDA-Toolkit: ${CUDA_VERSION} (nvidia-cuda-toolkit ${CUDA_CAND}) - kompatibel"
+    fi
   else
     warn "CUDA-Toolkit: Installation uebersprungen - ${CUDA_SKIP_REASON}"
   fi
@@ -594,10 +754,32 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
 
   plan_cuda_toolkit
   if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
-    info "CUDA-Toolkit ${CUDA_VERSION} wird installiert (nvidia-cuda-toolkit ${CUDA_CAND}) ..."
-    apt_install nvidia-cuda-toolkit
-    CUDA_INSTALLED="$( (nvcc --version 2>/dev/null || /usr/local/cuda/bin/nvcc --version 2>/dev/null) | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
-    ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
+    if [[ "$CUDA_SOURCE" == "nvidia-repo" ]]; then
+      info "CUDA-Toolkit ${CUDA_VERSION} wird aus dem NVIDIA-CUDA-Repository installiert (${CUDA_TOOLKIT_PKG}) ..."
+      if ensure_nvidia_cuda_repo; then
+        apt_install "$CUDA_TOOLKIT_PKG"
+        provision_nvidia_cuda_env "$CUDA_VERSION"
+        # Aelteres Ubuntu-Toolkit entfernen, damit keine konkurrierende nvcc-Version bleibt
+        UBUNTU_OLD_STATUS="$(dpkg-query -W -f='${Status} ${Version}\n' nvidia-cuda-toolkit 2>/dev/null || true)"
+        if [[ "$UBUNTU_OLD_STATUS" == "install ok installed"* ]]; then
+          UBUNTU_OLD_VER="${UBUNTU_OLD_STATUS##* }"
+          if ! ver_ge "$UBUNTU_OLD_VER" "$CUDA_VERSION"; then
+            info "Aelteres Ubuntu-CUDA-Toolkit (${UBUNTU_OLD_VER}) wird entfernt ..."
+            best_effort "Entfernen von nvidia-cuda-toolkit" apt-get "${APT_OPTS[@]}" remove nvidia-cuda-toolkit
+            best_effort "Aufraeumen alter CUDA-Pakete" apt-get "${APT_OPTS[@]}" autoremove
+          fi
+        fi
+        CUDA_INSTALLED="$(detect_installed_cuda_version || true)"
+        ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
+      else
+        warn "NVIDIA-CUDA-Repository konnte nicht eingerichtet werden - CUDA-Toolkit ${CUDA_VERSION} wird uebersprungen."
+      fi
+    else
+      info "CUDA-Toolkit ${CUDA_VERSION} wird installiert (nvidia-cuda-toolkit ${CUDA_CAND}) ..."
+      apt_install nvidia-cuda-toolkit
+      CUDA_INSTALLED="$(detect_installed_cuda_version || true)"
+      ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
+    fi
   else
     warn "CUDA-Toolkit wird nicht installiert: ${CUDA_SKIP_REASON}."
   fi
@@ -1306,12 +1488,15 @@ def read_smart_status():
 
 
 def detect_cuda_toolkit():
-    """Return the installed CUDA toolkit version (e.g. "12.4") or None."""
+    """Return the newest installed CUDA toolkit version (e.g. "13.5") or None."""
     candidates = []
     nvcc = shutil.which("nvcc")
     if nvcc:
         candidates.append(nvcc)
     candidates.append("/usr/local/cuda/bin/nvcc")
+    for path in sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"), reverse=True):
+        candidates.append(path)
+    versions = []
     for path in candidates:
         try:
             res = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=3)
@@ -1319,7 +1504,14 @@ def detect_cuda_toolkit():
             continue
         match = re.search(r"release\s+(\d+\.\d+)", (res.stdout or "") + " " + (res.stderr or ""))
         if match:
-            return match.group(1)
+            versions.append(match.group(1))
+    if versions:
+        def _ver_key(v):
+            try:
+                return tuple(int(x) for x in v.split("."))
+            except ValueError:
+                return (0,)
+        return max(versions, key=_ver_key)
     try:
         res = subprocess.run(
             ["dpkg-query", "-W", "-f=${Version}", "nvidia-cuda-toolkit"],
@@ -2331,7 +2523,7 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
   printf '  NVIDIA-Treiber:   %s\n' "${DRIVER_PKG:-nicht installiert (keine kompatible Version)}"
   printf '  Treiber aktiv:    %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
 fi
-CUDA_SUM="$( (nvcc --version 2>/dev/null || /usr/local/cuda/bin/nvcc --version 2>/dev/null) | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -n1 || true)"
+CUDA_SUM="$(detect_installed_cuda_version || true)"
 printf '  CUDA-Toolkit:     %s\n' "${CUDA_SUM:-nicht installiert}"
 printf '  Dashboard:        %s\n' "$(systemctl is-active prelogin-dashboard.service 2>/dev/null || true)"
 printf '  Logdatei:         %s\n' "$LOG_FILE"

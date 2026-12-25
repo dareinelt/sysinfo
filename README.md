@@ -1,6 +1,6 @@
 # sysinfo
 
-![Live-Infokasten vor dem Login auf tty1](docs/screenshot.png)
+![Live-Infokasten vor dem Login auf tty1 unter Last: CPU- und GPU-Auslastung, VRAM, Temperaturen, SSD mit SMART-Status, Netzwerktraffic und CUDA 13.5](docs/screenshot.png)
 
 Automatisierte Ersteinrichtung für Ubuntu-Systeme mit Intel-CPU und einer oder mehreren
 NVIDIA-Grafikkarten: Systemaktualisierung, Treiberinstallation, Firmwareaktualisierung und ein
@@ -19,7 +19,7 @@ Ein einziges Skript (`sysinfo.sh`) erledigt alles:
 2. **Treiberinstallation**
    - `linux-firmware`, `fwupd`, `nvtop`, `pciutils`, `dmidecode`, `smartmontools`, `ubuntu-drivers-common`, `intel-microcode` (falls verfügbar)
    - NVIDIA: Die GPU-Generation wird erkannt und die dazu passende Treiberversion gewählt (siehe [GPU-Generation, Treiber und CUDA-Toolkit](#gpu-generation-treiber-und-cuda-toolkit)); bei Turing und neuer z. B. der empfohlene Treiber (`nvidia-driver-620-open`), bei Pascal/Volta der letzte unterstützte Branch (`nvidia-driver-580`, proprietär)
-   - **CUDA-Toolkit**: Das Ubuntu-Paket `nvidia-cuda-toolkit` (CUDA 12.4 unter Ubuntu 26.04) wird nur installiert, wenn es zur GPU-Generation und zum gewählten Treiber passt (geprüft gegen Generation, Mindest-Treiber und aktive UMD-Version); sonst wird die Installation mit Begründung übersprungen
+   - **CUDA-Toolkit**: Für jede GPU-Generation wird das **aktuellste kompatible** CUDA-Toolkit ermittelt und installiert – Kandidaten sind das Ubuntu-Paket `nvidia-cuda-toolkit` (12.4 unter Ubuntu 26.04) und die Pakete `cuda-toolkit-<M>-<m>` aus dem offiziellen NVIDIA-CUDA-Repository (über `cuda-keyring`; für Turing und neuer z. B. CUDA 13.5, das für Blackwell zwingend erforderlich ist). Geprüft wird gegen Generation, Mindest-Treiber und aktive UMD-Version; passt keine Version zu allen GPUs, wird die Installation mit Begründung übersprungen. Ein aus dem NVIDIA-Repo installiertes Toolkit wird über `/usr/local/cuda` und `/etc/profile.d/cuda.sh` systemweit bereitgestellt; ein älteres Ubuntu-Toolkit wird dabei entfernt
    - Intel: nutzt den Kernel-Treiber `i915` (Firmware über `linux-firmware`)
 3. **Firmwareaktualisierung**
    - Paket-Firmware über `linux-firmware` (apt)
@@ -72,13 +72,15 @@ Damit keine inkompatiblen Treiber- oder CUDA-Kombinationen installiert werden, e
 - **Erkennung:** Bevorzugt über `nvidia-smi --query-gpu=compute_cap` (wenn der Treiber bereits aktiv ist, z. B. `7.5` für Turing), sonst über den Chip-Codenamen aus `lspci`/`pci.ids` (z. B. `GP100`, `TU102GL`, `GA102`) und produktspezifische Namen (u. a. Tesla T10, Tesla T4, Tesla P100, Tesla V100, A100, H100, L40). Unterstützt werden Pascal, Volta, Turing, Ampere, Ada Lovelace, Hopper und Blackwell – auch als Mischbestückung.
 - **Mischbestückung:** Maßgeblich ist die älteste vorhandene Generation (z. B. RTX 4000 + P620 → Pascal begrenzt den Treiber auf Branch 580 und schließt Open-Kernel-Module aus).
 
-| GPU-Generation | Compute Capability | Treiberauswahl | CUDA-Toolkit (Ubuntu-Paket 12.4) |
+| GPU-Generation | Compute Capability | Treiberauswahl | Aktuellstes kompatibles CUDA-Toolkit |
 |---|---|---|---|
-| Pascal (z. B. GTX 10xx, Quadro P620, Tesla P100), Volta (V100) | 6.0–6.2, 7.0/7.2 | höchstens Branch 580, proprietär (`nvidia-driver-580`), keine Open-Module | kompatibel (Pascal/Volta werden bis CUDA 12.x unterstützt) |
-| Turing (z. B. Quadro RTX 4000, Tesla T4/T10), Ampere (RTX 30xx, RTX A…, A100), Ada (RTX 40xx, L40), Hopper (H100/H200) | 7.5, 8.0–8.9, 9.0 | aktueller/empfohlener Branch (z. B. `nvidia-driver-620-open`) | kompatibel |
-| Blackwell (RTX 50xx, B100/B200) | 10.x/12.x | aktueller/empfohlener Branch | **nicht kompatibel** – benötigt CUDA ≥ 12.8, Installation wird übersprungen |
+| Pascal (z. B. GTX 10xx, Quadro P620, Tesla P100), Volta (V100) | 6.0–6.2, 7.0/7.2 | höchstens Branch 580, proprietär (`nvidia-driver-580`), keine Open-Module | **CUDA 12.4** (Ubuntu-Paket `nvidia-cuda-toolkit`; Pascal/Volta werden nur bis CUDA 12.x unterstützt, das NVIDIA-Repo für Ubuntu 26.04 führt kein 12.x) |
+| Turing (z. B. Quadro RTX 4000, Tesla T4/T10), Ampere (RTX 30xx, RTX A…, A100), Ada (RTX 40xx, L40), Hopper (H100/H200) | 7.5, 8.0–8.9, 9.0 | aktueller/empfohlener Branch (z. B. `nvidia-driver-620-open`) | **aktuellstes NVIDIA-Repo-Toolkit** (z. B. `cuda-toolkit-13-5` = CUDA 13.5) |
+| Blackwell (RTX 50xx, B100/B200) | 10.x/12.x | aktueller/empfohlener Branch | **aktuellstes NVIDIA-Repo-Toolkit** (z. B. CUDA 13.5; Blackwell erfordert CUDA ≥ 12.8) |
 
-- **CUDA-Prüfung:** Das Toolkit wird nur installiert, wenn es die Generation unterstützt, der gewählte Treiber-Branch die Mindestanforderung erfüllt (CUDA 12.4 → Treiber ≥ 550; CUDA 13 → ≥ 580) und die aktive UMD-Version dazu passt. Andernfalls wird die Installation mit Begründung übersprungen.
+- **CUDA-Auswahl:** Alle verfügbaren Toolkits (Ubuntu-Paket + `cuda-toolkit-<M>-<m>`-Pakete aus dem NVIDIA-Repo, das per `cuda-keyring` eingerichtet wird) werden absteigend nach Version geprüft. Gewählt wird die höchste Version, die alle erkannten GPUs unterstützt, deren Mindest-Treiber-Branch erreicht ist (CUDA 12.0 → 525, 12.4 → 550, 12.8 → 570, CUDA 13 → 580) und die zur aktiven UMD-Version des Treibers passt. Beispiele: Turing → 13.5, Pascal/Volta → 12.4, Turing + Pascal → 12.4, Blackwell + Pascal → kein gemeinsames Toolkit (Überspringen mit Begründung).
+- **Bereitstellung:** Ein NVIDIA-Repo-Toolkit wird zusätzlich über `/etc/profile.d/cuda.sh` (PATH, `LD_LIBRARY_PATH`), `/etc/ld.so.conf.d/cuda.conf` und den Symlink `/usr/local/cuda` systemweit verfügbar gemacht; ein älteres Ubuntu-Toolkit (`nvidia-cuda-toolkit` 12.4) wird dabei entfernt. Läuft ein älteres Toolkit parallel, zeigt das Dashboard die höchste installierte Version.
+- **CUDA-Prüfung:** Passt keine verfügbare Version zu allen GPUs/Treiber, wird die Installation mit Begründung übersprungen (z. B. `Kein CUDA-Toolkit ist mit allen GPUs (Pascal/Blackwell) und Treiber Branch 580 kompatibel …`).
 - **`--dry-run`:** Zeigt Erkennung und Auswahl ohne Änderungen, z. B. `sudo ./sysinfo.sh --dry-run`. Für Tests lässt sich die Generation per Umgebungsvariable überschreiben: `SYSINFO_TEST_GPU_ARCH=pascal sudo ./sysinfo.sh --dry-run` oder `SYSINFO_TEST_GPU_ARCH="turing,pascal"`.
 
 ## Infokasten im Detail
