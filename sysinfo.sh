@@ -31,10 +31,13 @@ GPU_ARCHES=()
 GPU_COMPUTE_CAPS=()
 MAX_DRIVER_BRANCH=9999
 OPEN_OK=1
+OPEN_REQUIRED=0
 DRIVER_PKG=""
+DRIVER_SKIP_REASON=""
 DRIVER_BRANCH=""
 DRIVER_FLAVOUR=""
 SIGNED_MODULES_META=""
+TARGET_KERNEL=""
 CUDA_TOOLKIT_OK=0
 CUDA_VERSION=""
 CUDA_TOOLKIT_PKG=""
@@ -245,6 +248,11 @@ arch_allows_open() {
   esac
 }
 
+arch_requires_open() {
+  # Blackwell wird ausschliesslich von den Open Kernel Modules unterstuetzt
+  [[ "$1" == "blackwell" ]]
+}
+
 arch_cuda_ok() {
   # Ist das CUDA-Toolkit in Version $2 fuer die GPU-Generation $1 geeignet?
   local arch="$1" cuda="$2" major="${2%%.*}"
@@ -289,42 +297,93 @@ nvidia_cuda_suite() {
 list_nvidia_repo_cuda_toolkits() {
   # Listet "version package" fuer alle cuda-toolkit-<M>-<m> aus dem NVIDIA-Repo
   # (hoechste Version zuletzt). Aendert nichts am System (reiner HTTP-Abruf).
-  local suite url
+  # Warnungen gehen nach stderr, damit ein fehlgeschlagener Abruf nicht wie ein
+  # leeres Repository aussieht.
+  local suite url list
   suite="$(nvidia_cuda_suite)"
   [[ -n "$suite" ]] || return 0
+  if ! command -v curl >/dev/null 2>&1; then
+    warn "curl ist nicht installiert - das NVIDIA-CUDA-Repository wird bei der Auswahl nicht beruecksichtigt."
+    return 0
+  fi
   url="${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/Packages.gz"
-  curl -fsSL --max-time 60 "$url" 2>/dev/null | gzip -dc 2>/dev/null | \
+  if ! list="$(curl -fsSL --max-time 60 "$url" 2>/dev/null | gzip -dc 2>/dev/null | \
     awk '/^Package: cuda-toolkit-[0-9]+-[0-9]+$/ {
            pkg=$2; sub(/^cuda-toolkit-/, "", pkg); gsub(/-/, ".", pkg);
            print pkg, $2
-         }' | sort -u -k1,1V || true
+         }' | sort -u -k1,1V)"; then
+    warn "Paketliste des NVIDIA-CUDA-Repositorys (${url}) konnte nicht geladen werden - es wird bei der Auswahl nicht beruecksichtigt."
+    return 0
+  fi
+  if [[ -n "$list" ]]; then printf '%s\n' "$list"; fi
+}
+
+cuda_repo_active() {
+  # Ist das NVIDIA-CUDA-Repo fuer die Suite $1 in einer aktiven apt-Quelle eingetragen?
+  # Auskommentierte Eintraege und "Enabled: no" (z. B. nach do-release-upgrade) zaehlen nicht.
+  local suite="$1" f
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+    [[ -r "$f" ]] || continue
+    if grep -qE "^[[:space:]]*deb[[:space:]].*/cuda/repos/${suite}/" "$f"; then return 0; fi
+  done
+  for f in /etc/apt/sources.list.d/*.sources; do
+    [[ -r "$f" ]] || continue
+    if awk -v RS= -v suite="$suite" '
+         { stanza = "\n" $0 "\n" }
+         tolower(stanza) ~ /\nenabled:[ \t]*(no|false|off|0)[ \t]*\n/ { next }
+         {
+           n = split($0, lines, "\n")
+           for (i = 1; i <= n; i++)
+             if (lines[i] !~ /^#/ && index(lines[i], "/cuda/repos/" suite "/")) found = 1
+         }
+         END { exit !found }' "$f"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+disable_stale_cuda_repos() {
+  # Quellen des NVIDIA-CUDA-Repos fuer andere Ubuntu-Versionen stilllegen, damit apt
+  # keine Pakete verschiedener Releases mischt (*.disabled ignoriert apt).
+  local suite="$1" f
+  for f in /etc/apt/sources.list.d/cuda-*.list /etc/apt/sources.list.d/cuda-*.sources; do
+    [[ -f "$f" ]] || continue
+    if grep -q '/cuda/repos/ubuntu' "$f" && ! grep -q "/cuda/repos/${suite}/" "$f"; then
+      info "Veraltete NVIDIA-CUDA-Quelle wird deaktiviert: ${f} -> ${f}.disabled"
+      mv -f "$f" "${f}.disabled"
+    fi
+  done
 }
 
 ensure_nvidia_cuda_repo() {
   # Richtet das offizielle NVIDIA-CUDA-Repository (keyring + apt-Quelle) ein.
-  local suite tmpdeb
+  local suite tmpdir tmpdeb
   suite="$(nvidia_cuda_suite)"
   [[ -n "$suite" ]] || { warn "Ubuntu-Version nicht ermittelbar - NVIDIA-CUDA-Repo kann nicht eingerichtet werden."; return 1; }
-  if compgen -G "/etc/apt/sources.list.d/cuda-*.list" >/dev/null 2>&1 || \
-     compgen -G "/etc/apt/sources.list.d/cuda-*.sources" >/dev/null 2>&1; then
-    info "NVIDIA-CUDA-Repository ist bereits eingerichtet."
+  if cuda_repo_active "$suite"; then
+    info "NVIDIA-CUDA-Repository ist bereits eingerichtet (${suite})."
     return 0
   fi
   info "NVIDIA-CUDA-Repository wird eingerichtet (${suite}) ..."
-  tmpdeb="/var/tmp/cuda-keyring.deb"
+  # Privates Verzeichnis (0700): das Paket wird als root installiert und darf nicht
+  # unter einem vorhersagbaren Namen in einem allgemein beschreibbaren Pfad liegen.
+  tmpdir="$(mktemp -d)" || { warn "Temporaeres Verzeichnis konnte nicht angelegt werden."; return 1; }
+  tmpdeb="${tmpdir}/cuda-keyring.deb"
   if ! curl -fsSL --max-time 60 -o "$tmpdeb" \
       "${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/cuda-keyring_1.1-1_all.deb"; then
     warn "cuda-keyring konnte nicht von ${NVIDIA_CUDA_REPO_BASE} geladen werden."
-    rm -f "$tmpdeb"
+    rm -rf "$tmpdir"
     return 1
   fi
-  if ! dpkg -i "$tmpdeb" >/dev/null 2>&1; then
+  if ! dpkg --force-confdef --force-confold -i "$tmpdeb" >/dev/null 2>&1; then
     warn "cuda-keyring konnte nicht installiert werden."
-    rm -f "$tmpdeb"
+    rm -rf "$tmpdir"
     return 1
   fi
-  rm -f "$tmpdeb"
-  apt_update || true
+  rm -rf "$tmpdir"
+  disable_stale_cuda_repos "$suite"
+  apt_update || warn "apt-get update nach dem Einrichten des NVIDIA-CUDA-Repositorys fehlgeschlagen."
   return 0
 }
 
@@ -389,31 +448,41 @@ provision_nvidia_cuda_env() {
   ok "CUDA-Umgebung eingerichtet: ${root}/bin im PATH (/etc/profile.d/cuda.sh), /usr/local/cuda -> ${root}"
 }
 
+normalize_pci_bdf() {
+  # Bus-ID von nvidia-smi ("00000000:3B:00.0") in die sysfs-Schreibweise ("0000:3b:00.0")
+  local bdf="${1,,}"
+  if [[ "$bdf" =~ ^([0-9a-f]+):([0-9a-f]+:[0-9a-f]+\.[0-9a-f]+)$ ]]; then
+    printf '%04x:%s\n' "$((16#${BASH_REMATCH[1]}))" "${BASH_REMATCH[2]}"
+  else
+    printf '%s\n' "$bdf"
+  fi
+}
+
 detect_nvidia_gpus() {
   # Ermittelt alle NVIDIA-GPUs samt Generation/Compute Capability.
-  # Bevorzugt nvidia-smi (falls Treiber aktiv), sonst lspci/sysfs-Codenamen.
+  # Massgeblich ist der PCI-Bus: nvidia-smi listet nur GPUs, die der gerade geladene
+  # Treiber unterstuetzt, und wuerde z. B. eine Pascal-Karte neben einer Turing-Karte
+  # mit Treiber 620 verschweigen. nvidia-smi ergaenzt nur Name und Compute Capability.
   GPU_DESCRIPTIONS=()
   GPU_ARCHES=()
   GPU_COMPUTE_CAPS=()
-  local dev vendor cls bdf desc name cc arch out line
+  local dev vendor cls bdf desc name cc arch out bus include_vfio
+  local -A smi_names=() smi_caps=()
 
   if command -v nvidia-smi >/dev/null 2>&1; then
-    if out="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader,nounits 2>/dev/null)" && [[ -n "$out" ]]; then
-      while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        name="$(printf '%s' "$line" | cut -d, -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-        cc="$(printf '%s' "$line" | cut -d, -f2 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-        [[ -n "$name" ]] || continue
-        arch="$(arch_from_compute_cap "$cc")"
-        if [[ -z "$arch" ]]; then arch="$(arch_from_gpu_name "$name")"; fi
-        GPU_DESCRIPTIONS+=("$name")
-        GPU_ARCHES+=("${arch:-unknown}")
-        GPU_COMPUTE_CAPS+=("$cc")
+    if out="$(nvidia-smi --query-gpu=pci.bus_id,compute_cap,name --format=csv,noheader,nounits 2>/dev/null)" && [[ -n "$out" ]]; then
+      while IFS=, read -r bus cc name; do
+        bus="$(normalize_pci_bdf "${bus//[[:space:]]/}")"
+        [[ -n "$bus" ]] || continue
+        smi_caps["$bus"]="${cc//[[:space:]]/}"
+        smi_names["$bus"]="$(printf '%s' "$name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
       done <<< "$out"
     fi
   fi
 
-  if [[ ${#GPU_ARCHES[@]} -eq 0 ]]; then
+  # An VMs durchgereichte GPUs (vfio-pci) braucht der Host-Treiber nicht zu unterstuetzen;
+  # sie zaehlen nur, wenn es keine anderen NVIDIA-GPUs gibt.
+  for include_vfio in 0 1; do
     for dev in /sys/bus/pci/devices/*; do
       [[ -r "$dev/vendor" ]] || continue
       vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
@@ -423,20 +492,26 @@ detect_nvidia_gpus() {
         0x03*) ;;
         *) continue ;;
       esac
+      if (( include_vfio == 0 )) && [[ "$(basename "$(readlink "$dev/driver" 2>/dev/null || true)")" == "vfio-pci" ]]; then
+        continue
+      fi
       bdf="$(basename "$dev")"
-      desc=""
-      if command -v lspci >/dev/null 2>&1; then
-        desc="$(lspci -s "$bdf" -nn 2>/dev/null | sed 's/^[^:]*:[^:]*:[^:]*: //' || true)"
+      cc="${smi_caps[$bdf]:-}"
+      desc="${smi_names[$bdf]:-}"
+      arch="$(arch_from_compute_cap "$cc")"
+      if [[ -z "$desc" ]] && command -v lspci >/dev/null 2>&1; then
+        desc="$(lspci -s "$bdf" -nn 2>/dev/null | sed 's/^[^ ]* [^[]*\[[0-9a-fA-F]*\]: //' || true)"
         desc="${desc#NVIDIA Corporation }"
         desc="${desc% \[10de:*}"
       fi
       if [[ -z "$desc" ]]; then desc="NVIDIA GPU ${bdf}"; fi
-      arch="$(arch_from_gpu_name "$desc")"
+      if [[ -z "$arch" ]]; then arch="$(arch_from_gpu_name "$desc")"; fi
       GPU_DESCRIPTIONS+=("$desc")
       GPU_ARCHES+=("${arch:-unknown}")
-      GPU_COMPUTE_CAPS+=("")
+      GPU_COMPUTE_CAPS+=("$cc")
     done
-  fi
+    if [[ ${#GPU_ARCHES[@]} -gt 0 ]]; then break; fi
+  done
 
   # Nur fuer Tests/Dokumentation: Generation per Umgebungsvariable ueberschreiben,
   # z. B. SYSINFO_TEST_GPU_ARCH="pascal" oder "turing,blackwell"
@@ -466,8 +541,9 @@ list_driver_candidates() {
 
 select_driver_package() {
   # $1 = max. erlaubter Branch (9999 = unbegrenzt), $2 = Open-Module erlaubt (1/0),
-  # $3 = empfohlenes Paket (optional). Gibt das passende Paket aus.
-  local max_branch="$1" open_ok="$2" rec="${3:-}"
+  # $3 = empfohlenes Paket (optional), $4 = Open-Module erforderlich (1/0).
+  # Gibt das passende Paket aus.
+  local max_branch="$1" open_ok="$2" rec="${3:-}" open_required="${4:-0}"
   local br pkg op best_pkg="" best_branch=0 best_open=0 line
   local -a cands=()
   mapfile -t cands < <(list_driver_candidates)
@@ -476,7 +552,8 @@ select_driver_package() {
   if [[ -n "$rec" ]]; then
     for line in "${cands[@]}"; do
       read -r br pkg op <<< "$line"
-      if [[ "$pkg" == "$rec" ]] && (( br <= max_branch )) && { (( op == 0 )) || (( open_ok == 1 )); }; then
+      if [[ "$pkg" == "$rec" ]] && (( br <= max_branch )) && { (( op == 0 )) || (( open_ok == 1 )); } \
+         && { (( op == 1 )) || (( open_required == 0 )); }; then
         echo "$pkg"
         return 0
       fi
@@ -488,6 +565,7 @@ select_driver_package() {
     read -r br pkg op <<< "$line"
     if (( br > max_branch )); then continue; fi
     if (( op == 1 )) && (( open_ok == 0 )); then continue; fi
+    if (( op == 0 )) && (( open_required == 1 )); then continue; fi
     if (( best_branch == 0 )) || (( br > best_branch )) || { (( br == best_branch )) && (( op == 1 )) && (( best_open == 0 )); }; then
       best_pkg="$pkg"
       best_branch="$br"
@@ -537,10 +615,22 @@ nvidia_driver_flavour() {
   fi
 }
 
+boot_target_kernel() {
+  # Kernel, der nach dem naechsten Neustart laeuft: der neueste installierte. Nach einem
+  # full-upgrade im selben Lauf ist das nicht mehr der laufende Kernel (uname -r).
+  local f rel best=""
+  for f in /boot/vmlinuz-*; do
+    rel="${f#/boot/vmlinuz-}"
+    [[ -d "/lib/modules/${rel}" ]] || continue
+    if [[ -z "$best" ]] || ver_ge "$rel" "$best"; then best="$rel"; fi
+  done
+  printf '%s\n' "${best:-$(uname -r)}"
+}
+
 find_signed_nvidia_modules_meta() {
   # Sucht das Metapaket fuer vorgebaute, von Canonical signierte Kernelmodule
   # (z. B. linux-modules-nvidia-580-generic), das nvidia-dkms-<flavour> bereitstellt
-  # und die Module fuer den laufenden Kernel (linux-modules-nvidia-<flavour>-<uname -r>)
+  # und die Module fuer den Zielkernel ($2 = linux-modules-nvidia-<flavour>-<Kernel>)
   # enthaelt. Gibt nichts aus, wenn fuer den Kernel keine vorgebauten Module existieren.
   local flavour="$1" abi_pkg="$2"
   local pkg cand info
@@ -590,10 +680,13 @@ plan_nvidia_driver() {
 
   MAX_DRIVER_BRANCH=9999
   OPEN_OK=1
+  OPEN_REQUIRED=0
+  DRIVER_SKIP_REASON=""
   for arch in "${GPU_ARCHES[@]}"; do
     mb="$(arch_max_driver_major "$arch")"
     if (( mb < MAX_DRIVER_BRANCH )); then MAX_DRIVER_BRANCH=$mb; fi
     if ! arch_allows_open "$arch"; then OPEN_OK=0; fi
+    if arch_requires_open "$arch"; then OPEN_REQUIRED=1; fi
   done
 
   local rec=""
@@ -603,8 +696,18 @@ plan_nvidia_driver() {
     rec="$(ubuntu-drivers devices 2>/dev/null | awk '/recommended/ {print $3; exit}' || true)"
   fi
 
-  DRIVER_PKG="$(select_driver_package "$MAX_DRIVER_BRANCH" "$OPEN_OK" "$rec")"
+  DRIVER_PKG=""
   DRIVER_BRANCH=""
+  if (( OPEN_REQUIRED == 1 )) && (( OPEN_OK == 0 )); then
+    # Kein Treiber bedient alle Karten: nichts umstellen, statt eine davon lahmzulegen
+    DRIVER_SKIP_REASON="Blackwell erfordert Open-Kernel-Module, mindestens eine aeltere GPU (vor Turing) unterstuetzt nur den proprietaeren Treiber - kein Treiber funktioniert mit allen eingebauten GPUs"
+    warn "${DRIVER_SKIP_REASON}. Der vorhandene Treiber bleibt unveraendert."
+    DRIVER_FLAVOUR=""
+    SIGNED_MODULES_META=""
+    return 0
+  fi
+
+  DRIVER_PKG="$(select_driver_package "$MAX_DRIVER_BRANCH" "$OPEN_OK" "$rec" "$OPEN_REQUIRED")"
   if [[ -n "$DRIVER_PKG" ]]; then
     DRIVER_BRANCH="$(driver_branch_of "$DRIVER_PKG")"
     if [[ -n "$rec" && "$DRIVER_PKG" == "$rec" ]]; then
@@ -616,18 +719,23 @@ plan_nvidia_driver() {
       info "Open-Kernel-Module sind erst ab Turing verfuegbar - proprietaerer Treiber wird verwendet."
     fi
   else
-    warn "Keine zur GPU-Generation passende Treiberversion in den Paketquellen gefunden (max. zulaessiger Branch: ${MAX_DRIVER_BRANCH}; empfohlen war ${rec:-unbekannt}). NVIDIA-Treiberinstallation wird uebersprungen."
+    DRIVER_SKIP_REASON="keine zur GPU-Generation passende Treiberversion in den Paketquellen (max. zulaessiger Branch: ${MAX_DRIVER_BRANCH}; empfohlen war ${rec:-unbekannt})"
+    warn "NVIDIA-Treiberinstallation wird uebersprungen: ${DRIVER_SKIP_REASON}."
   fi
 
   DRIVER_FLAVOUR=""
   SIGNED_MODULES_META=""
   if [[ -n "$DRIVER_PKG" && -n "$DRIVER_BRANCH" ]]; then
     DRIVER_FLAVOUR="$(nvidia_driver_flavour "$DRIVER_PKG" "$DRIVER_BRANCH")"
-    SIGNED_MODULES_META="$(find_signed_nvidia_modules_meta "$DRIVER_FLAVOUR" "linux-modules-nvidia-${DRIVER_FLAVOUR}-$(uname -r)")"
+    TARGET_KERNEL="$(boot_target_kernel)"
+    if [[ "$TARGET_KERNEL" != "$(uname -r)" ]]; then
+      info "Nach dem Neustart laeuft Kernel ${TARGET_KERNEL} (derzeit $(uname -r)) - Kernelmodule werden dafuer ausgewaehlt."
+    fi
+    SIGNED_MODULES_META="$(find_signed_nvidia_modules_meta "$DRIVER_FLAVOUR" "linux-modules-nvidia-${DRIVER_FLAVOUR}-${TARGET_KERNEL}")"
     if [[ -n "$SIGNED_MODULES_META" ]]; then
-      info "Kernelmodule: vorgebaut und von Canonical signiert (${SIGNED_MODULES_META} fuer Kernel $(uname -r)) - Secure-Boot-tauglich, kein DKMS erforderlich."
+      info "Kernelmodule: vorgebaut und von Canonical signiert (${SIGNED_MODULES_META} fuer Kernel ${TARGET_KERNEL}) - Secure-Boot-tauglich, kein DKMS erforderlich."
     elif secureboot_enabled; then
-      warn "Secure Boot ist aktiv, aber fuer Kernel $(uname -r) gibt es keine vorgebauten signierten NVIDIA-Module - das DKMS-Modul wird mit einem lokalen MOK signiert und muss nach dem Neustart im MokManager bestaetigt werden."
+      warn "Secure Boot ist aktiv, aber fuer Kernel ${TARGET_KERNEL} gibt es keine vorgebauten signierten NVIDIA-Module - das DKMS-Modul wird mit einem lokalen MOK signiert und muss nach dem Neustart im MokManager bestaetigt werden."
     fi
   fi
 }
@@ -734,10 +842,10 @@ print_nvidia_plan() {
     if [[ -n "$SIGNED_MODULES_META" ]]; then
       ok "Kernelmodule: ${SIGNED_MODULES_META} (vorgebaut, Canonical-signiert, Secure-Boot-tauglich; kein DKMS)"
     elif secureboot_enabled; then
-      warn "Kernelmodule: keine vorgebauten signierten Module fuer Kernel $(uname -r) - DKMS-Modul benoetigt MOK-Enrollment (Secure Boot aktiv)"
+      warn "Kernelmodule: keine vorgebauten signierten Module fuer Kernel ${TARGET_KERNEL} - DKMS-Modul benoetigt MOK-Enrollment (Secure Boot aktiv)"
     fi
   else
-    warn "Treiber: keine kompatible Version in den Paketquellen (max. Branch ${MAX_DRIVER_BRANCH})"
+    warn "Treiber: Installation uebersprungen - ${DRIVER_SKIP_REASON}"
   fi
   if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
     if [[ "$CUDA_SOURCE" == "nvidia-repo" ]]; then
@@ -813,7 +921,7 @@ ok "Systemaktualisierung abgeschlossen."
 # ---------------------------------------------------------------------------
 step "Treiberinstallation"
 info "Basiswerkzeuge und Firmware-Pakete werden installiert ..."
-PKGS=(linux-firmware fwupd nvtop pciutils dmidecode smartmontools)
+PKGS=(linux-firmware fwupd nvtop pciutils dmidecode smartmontools curl ca-certificates)
 if apt-cache show ubuntu-drivers-common >/dev/null 2>&1; then
   PKGS+=(ubuntu-drivers-common)
 fi
@@ -832,7 +940,16 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
       # Beide in einem apt-Aufruf: das Metapaket stellt nvidia-dkms-<Branch> bereit,
       # daher wird das echte DKMS-Paket (Module nur mit lokalem MOK signiert, unter
       # Secure Boot ohne Enrollment abgelehnt) gar nicht erst installiert.
-      apt_install "$DRIVER_PKG" "$SIGNED_MODULES_META"
+      DRIVER_INSTALL_PKGS=("$DRIVER_PKG" "$SIGNED_MODULES_META")
+      if [[ "$TARGET_KERNEL" != "$(uname -r)" ]]; then
+        # Module zusaetzlich fuer den noch laufenden Kernel, sofern dessen Paket zur
+        # Treiberversion passt (aeltere ABI-Pakete sind an eine Version gebunden).
+        RUNNING_MODULES_PKG="linux-modules-nvidia-${DRIVER_FLAVOUR}-$(uname -r)"
+        if apt-get -s "${APT_OPTS[@]}" install "${DRIVER_INSTALL_PKGS[@]}" "$RUNNING_MODULES_PKG" >/dev/null 2>&1; then
+          DRIVER_INSTALL_PKGS+=("$RUNNING_MODULES_PKG")
+        fi
+      fi
+      apt_install "${DRIVER_INSTALL_PKGS[@]}"
       DKMS_PKG="nvidia-dkms-${DRIVER_FLAVOUR}"
       if [[ "$(dpkg-query -W -f='${Status}' "$DKMS_PKG" 2>/dev/null || true)" == "install ok installed" ]]; then
         # DKMS-Module liegen in updates/dkms und verdecken die signierten Module
@@ -846,15 +963,18 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
       ok "NVIDIA-Treiber installiert: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
     fi
   else
-    warn "NVIDIA-Treiberinstallation uebersprungen (keine passende Treiberversion fuer die GPU-Generation)."
+    warn "NVIDIA-Treiberinstallation uebersprungen (${DRIVER_SKIP_REASON})."
   fi
 
   plan_cuda_toolkit
   if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
     if [[ "$CUDA_SOURCE" == "nvidia-repo" ]]; then
       info "CUDA-Toolkit ${CUDA_VERSION} wird aus dem NVIDIA-CUDA-Repository installiert (${CUDA_TOOLKIT_PKG}) ..."
-      if ensure_nvidia_cuda_repo; then
-        apt_install "$CUDA_TOOLKIT_PKG"
+      if ! ensure_nvidia_cuda_repo; then
+        warn "NVIDIA-CUDA-Repository konnte nicht eingerichtet werden - CUDA-Toolkit ${CUDA_VERSION} wird uebersprungen."
+      elif ! apt_install "$CUDA_TOOLKIT_PKG"; then
+        warn "CUDA-Toolkit ${CUDA_VERSION} konnte nicht installiert werden (z. B. zu wenig Speicherplatz) - wird uebersprungen."
+      else
         provision_nvidia_cuda_env "$CUDA_VERSION"
         # Aelteres Ubuntu-Toolkit entfernen, damit keine konkurrierende nvcc-Version bleibt
         UBUNTU_OLD_STATUS="$(dpkg-query -W -f='${Status} ${Version}\n' nvidia-cuda-toolkit 2>/dev/null || true)"
@@ -868,14 +988,15 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
         fi
         CUDA_INSTALLED="$(detect_installed_cuda_version || true)"
         ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
-      else
-        warn "NVIDIA-CUDA-Repository konnte nicht eingerichtet werden - CUDA-Toolkit ${CUDA_VERSION} wird uebersprungen."
       fi
     else
       info "CUDA-Toolkit ${CUDA_VERSION} wird installiert (nvidia-cuda-toolkit ${CUDA_CAND}) ..."
-      apt_install nvidia-cuda-toolkit
-      CUDA_INSTALLED="$(detect_installed_cuda_version || true)"
-      ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
+      if apt_install nvidia-cuda-toolkit; then
+        CUDA_INSTALLED="$(detect_installed_cuda_version || true)"
+        ok "CUDA-Toolkit installiert: ${CUDA_INSTALLED:-${CUDA_VERSION:-unbekannt}}"
+      else
+        warn "CUDA-Toolkit ${CUDA_VERSION} konnte nicht installiert werden (z. B. zu wenig Speicherplatz) - wird uebersprungen."
+      fi
     fi
   else
     warn "CUDA-Toolkit wird nicht installiert: ${CUDA_SKIP_REASON}."
@@ -975,6 +1096,7 @@ DEFAULT_SIZE = (24, 80)
 KERNEL_CHECK_STATE = "/var/lib/sysinfo/kernel-check.json"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+CURSOR_RE = re.compile(r"\x1b\[(\d+);(\d+)H")
 
 C_RESET = "\x1b[0m"
 C_BORDER = "\x1b[96m"
@@ -1091,7 +1213,11 @@ def add_bar_row(out, label, pct, value_text, text_width, bar_width):
 # --------------------------------------------------------------------------
 
 def read_cpu_stat():
-    """Return aggregate (total, idle) and per-CPU {cpu_id: (total, idle)} times."""
+    """Return aggregate (total, idle) and per-CPU {cpu_id: (total, idle)} times.
+
+    guest/guest_nice (fields 9 and 10) are already included in user/nice and must
+    not be added again, otherwise the load of KVM hosts is overestimated.
+    """
     agg = None
     per_cpu = {}
     with open("/proc/stat", "r", encoding="ascii") as f:
@@ -1107,10 +1233,10 @@ def read_cpu_stat():
                 continue
             idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
             if parts[0] == "cpu":
-                agg = (sum(vals), idle)
+                agg = (sum(vals[:8]), idle)
             else:
                 try:
-                    per_cpu[int(parts[0][3:])] = (sum(vals), idle)
+                    per_cpu[int(parts[0][3:])] = (sum(vals[:8]), idle)
                 except ValueError:
                     continue
     return (agg if agg else (0, 0)), per_cpu
@@ -1194,13 +1320,19 @@ def cpu_static_info():
 
 
 def read_rapl_packages():
-    """Read RAPL package energy counters: {key: {"name", "energy", "max"}} in µJ."""
+    """Read RAPL package energy counters: {key: {"name", "energy", "max"}} in µJ.
+
+    The same package may be exposed by several interfaces (intel-rapl:0 via MSR,
+    intel-rapl-mmio:0 via MMIO). Every package is only counted once, MSR preferred.
+    """
     base = "/sys/class/powercap"
     packages = {}
     try:
-        entries = sorted(os.listdir(base))
+        entries = sorted(os.listdir(base),
+                         key=lambda e: (not e.startswith("intel-rapl:"), e))
     except OSError:
         return packages
+    seen_names = set()
     for entry in entries:
         if not entry.startswith("intel-rapl") or entry.count(":") != 1:
             continue
@@ -1208,7 +1340,7 @@ def read_rapl_packages():
         try:
             with open(os.path.join(path, "name"), "r", encoding="ascii") as f:
                 name = f.read().strip()
-            if not name.startswith("package"):
+            if not name.startswith("package") or name in seen_names:
                 continue
             with open(os.path.join(path, "energy_uj"), "r", encoding="ascii") as f:
                 energy = int(f.read().strip())
@@ -1219,6 +1351,7 @@ def read_rapl_packages():
                 max_energy = int(f.read().strip())
         except (OSError, ValueError):
             max_energy = None
+        seen_names.add(name)
         packages[entry] = {"name": name, "energy": energy, "max": max_energy}
     return packages
 
@@ -1265,9 +1398,11 @@ def read_pcie_link_from_sysfs(bus_id):
     """
     if not bus_id:
         return None
-    dev_name = bus_id.strip()
-    if re.match(r"^[0-9A-Fa-f]{8}:", dev_name):
-        dev_name = dev_name[4:]
+    # nvidia-smi prints "00000000:3B:00.0", sysfs uses "0000:3b:00.0"
+    dev_name = bus_id.strip().lower()
+    domain_m = re.match(r"^([0-9a-f]+):([0-9a-f]+:[0-9a-f]+\.[0-9a-f]+)$", dev_name)
+    if domain_m:
+        dev_name = f"{int(domain_m.group(1), 16):04x}:{domain_m.group(2)}"
     path = os.path.realpath(f"/sys/bus/pci/devices/{dev_name}")
     if not os.path.isdir(path):
         return None
@@ -1626,26 +1761,29 @@ def read_disk(path="/"):
     return {"total": total, "free": free}
 
 
-# ATA attribute IDs that indicate reliability problems when their raw value is non-zero
-SMART_CRITICAL_ATA_IDS = {5, 10, 183, 184, 187, 188, 196, 197, 198, 199, 201}
+# ATA attribute IDs that indicate reliability problems when their raw value is non-zero.
+# 188 (command timeout) and 199 (CRC errors) are left out on purpose: some vendors pack
+# several counters into the raw value of 188, and both keep old, harmless events forever.
+# They still count once the drive itself reports them via when_failed.
+SMART_CRITICAL_ATA_IDS = {5, 10, 183, 184, 187, 196, 197, 198, 201}
 
 
-def root_block_device():
-    """Block device (e.g. sda, nvme0n1) backing the root filesystem, or None."""
+def root_block_devices():
+    """Physical disks (e.g. ["sda", "sdb"]) backing the root filesystem.
+
+    Stacked devices (LVM, LUKS, md RAID) are resolved through all of their slaves.
+    """
     try:
         st = os.stat("/")
     except OSError:
-        return None
-    major, minor = os.major(st.st_dev), os.minor(st.st_dev)
-    cur = f"/sys/dev/block/{major}:{minor}"
+        return []
+    disks = []
     seen = set()
-    while cur:
-        try:
-            cur = os.path.realpath(cur)
-        except OSError:
-            return None
+    pending = [f"/sys/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}"]
+    while pending:
+        cur = os.path.realpath(pending.pop(0))
         if cur in seen:
-            return None
+            continue
         seen.add(cur)
         slaves_dir = os.path.join(cur, "slaves")
         try:
@@ -1653,15 +1791,14 @@ def root_block_device():
         except OSError:
             slaves = []
         if slaves:
-            cur = os.path.join(slaves_dir, slaves[0])
+            pending.extend(os.path.join(slaves_dir, name) for name in slaves)
             continue
         if os.path.exists(os.path.join(cur, "partition")):
             cur = os.path.dirname(cur)
         base = os.path.basename(cur)
-        if base:
-            return base
-        return None
-    return None
+        if base and base not in disks:
+            disks.append(base)
+    return disks
 
 
 def evaluate_smart(data):
@@ -1707,19 +1844,8 @@ def evaluate_smart(data):
     return None
 
 
-def read_smart_status():
-    """SMART state of the root block device via smartctl: 'ok'/'warn'/'fail'/None."""
-    dev = root_block_device()
-    if not dev:
-        return None
-    smartctl = shutil.which("smartctl")
-    if not smartctl:
-        for cand in ("/usr/sbin/smartctl", "/sbin/smartctl"):
-            if os.path.exists(cand):
-                smartctl = cand
-                break
-    if not smartctl:
-        return None
+def read_disk_smart(smartctl, dev):
+    """SMART state of a single disk: 'ok'/'warn'/'fail', or None if unavailable."""
     try:
         res = subprocess.run([smartctl, "-j", "-H", "-A", f"/dev/{dev}"],
                              capture_output=True, text=True, timeout=4)
@@ -1733,6 +1859,30 @@ def read_smart_status():
     except ValueError:
         return None
     return evaluate_smart(data)
+
+
+def read_smart_status():
+    """Worst SMART state of all disks backing the root filesystem.
+
+    'ok' is only returned when every disk was checked; a disk without SMART data
+    yields None unless another one already reports a problem.
+    """
+    devs = root_block_devices()
+    if not devs:
+        return None
+    smartctl = shutil.which("smartctl")
+    if not smartctl:
+        for cand in ("/usr/sbin/smartctl", "/sbin/smartctl"):
+            if os.path.exists(cand):
+                smartctl = cand
+                break
+    if not smartctl:
+        return None
+    states = [read_disk_smart(smartctl, dev) for dev in devs]
+    for state in ("fail", "warn", None):
+        if state in states:
+            return state
+    return "ok"
 
 
 def detect_cuda_toolkit():
@@ -1881,7 +2031,7 @@ class Collector:
         self.static["cuda"] = detect_cuda_toolkit()
         self.static["ram_modules"] = read_ram_modules()
         self.static["mem_total_gib"] = read_mem()["ram_total"]
-        self.net_iface = default_network_interface()
+        self.net_iface = None  # re-evaluated on every sample, see read_network()
         self.prev_net = None
         self.prev_net_time = None
         self.prev_rapl = read_rapl_packages()
@@ -1890,6 +2040,13 @@ class Collector:
         self.smart_time = None
 
     def read_network(self):
+        # The default route may appear only after the service has started (DHCP) or
+        # move to another NIC later, so never pin the interface.
+        iface = default_network_interface()
+        if iface != self.net_iface:
+            self.net_iface = iface
+            self.prev_net = None
+            self.prev_net_time = None
         if not self.net_iface:
             return None
         counters = read_net_counters(self.net_iface)
@@ -1972,10 +2129,11 @@ class Collector:
                     continue
                 watts = delta / 1_000_000.0 / elapsed
                 total_w += watts
-                if cur["name"].startswith("package-"):
-                    suffix = cur["name"].split("-", 1)[1]
-                    if suffix.isdigit():
-                        power_by_socket[int(suffix)] = watts
+                # "package-0", or "package-0-die-1" on multi-die packages
+                pkg_m = re.match(r"package-(\d+)(?:-die-\d+)?$", cur["name"])
+                if pkg_m:
+                    pkg_id = int(pkg_m.group(1))
+                    power_by_socket[pkg_id] = power_by_socket.get(pkg_id, 0.0) + watts
             if power_by_socket:
                 cpu_power = total_w
         self.prev_rapl = rapl
@@ -2372,6 +2530,27 @@ def build_view(m, st, rows, cols, full=False, boot=False):
     return {"box": box_str, "full": full_str}
 
 
+def box_layout(view):
+    """Cursor positions used by the box; they change when the box grows or shrinks."""
+    return tuple(CURSOR_RE.findall(view["box"]))
+
+
+def overlay_frame(full_text, prompt, rows):
+    """Turn a full screen paint into one that leaves the login prompt rows untouched.
+
+    Only the dashboard region above the separator is cleared, and the prompt is not
+    printed again, so a partially typed username stays intact.
+    """
+    clear_all = "\x1b[2J\x1b[H"
+    if full_text.startswith(clear_all):
+        full_text = full_text[len(clear_all):]
+    tail = f"\x1b[{rows - 1};1H" + prompt
+    if full_text.endswith(tail):
+        full_text = full_text[:-len(tail)]
+    clear_rows = "".join(f"\x1b[{row};1H\x1b[2K" for row in range(1, rows - 2))
+    return C_RESET + clear_rows + full_text
+
+
 # --------------------------------------------------------------------------
 # runtime / getty coordination
 # --------------------------------------------------------------------------
@@ -2471,6 +2650,8 @@ class Dashboard:
         self.active = False
         self.need_repaint = False
         self.last_pid = None
+        self.getty_pid = 0   # MainPID of getty@tty1 as seen by the main loop
+        self.layout = None   # box layout currently on screen
 
     def on_signal(self, signum, frame):
         self.stop = True
@@ -2522,23 +2703,52 @@ class Dashboard:
             except OSError:
                 return False
 
+    def phase_is(self, *phases):
+        """Re-check the getty phase right before writing to the tty.
+
+        Collecting the samples can take seconds (nvidia-smi, smartctl). A user may
+        have logged in meanwhile, and a session must never be painted over.
+        """
+        return getty_phase(self.getty_pid, "active") in phases
+
     def paint_boot(self):
         rows, cols = self.tty_size()
         m = self.collector.sample()
         view = build_view(m, self.collector.static, rows, cols, full=True, boot=True)
-        return self.write("\x1b[?25l" + view["full"] + "\x1b[?25h")
+        if not self.write("\x1b[?25l" + view["full"] + "\x1b[?25h"):
+            return False
+        self.layout = box_layout(view)
+        return True
 
     def repaint_with_prompt(self):
         rows, cols = self.tty_size()
         m = self.collector.sample()
         view = build_view(m, self.collector.static, rows, cols, full=True, boot=False)
-        return self.write("\x1b[?25l" + view["full"] + "\x1b[?25h")
+        if not self.phase_is("prompt"):
+            return False
+        if not self.write("\x1b[?25l" + view["full"] + "\x1b[?25h"):
+            return False
+        self.layout = box_layout(view)
+        return True
 
     def refresh_live(self):
         rows, cols = self.tty_size()
         m = self.collector.sample()
-        view = build_view(m, self.collector.static, rows, cols, full=False)
-        return self.write("\x1b[?25l\x1b7" + view["box"] + "\x1b8\x1b[?25h")
+        static = self.collector.static
+        view = build_view(m, static, rows, cols, full=False)
+        frame = view["box"]
+        layout = box_layout(view)
+        if self.layout is not None and layout != self.layout:
+            # The box changed its size or position (a row wraps now, or no longer
+            # does): remove the remains of the previous frame as well.
+            view = build_view(m, static, rows, cols, full=True, boot=False)
+            frame = overlay_frame(view["full"], static["prompt"], rows)
+        if not self.phase_is("prompt", "auth"):
+            return False
+        if not self.write("\x1b[?25l\x1b7" + frame + "\x1b8\x1b[?25h"):
+            return False
+        self.layout = layout
+        return True
 
     def run(self):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -2579,18 +2789,28 @@ class Dashboard:
         time.sleep(0.25)  # short baseline for CPU usage deltas
         self.active = True
         if prompt_pid:
+            self.getty_pid = prompt_pid
             ok = self.repaint_with_prompt()
             self.last_pid = prompt_pid
             self.need_repaint = not ok
         else:
-            boot_ok = self.paint_boot()
-            self.last_pid = None
-            self.need_repaint = not boot_ok
+            pid, unit_state = getty_info()
+            if getty_phase(pid, unit_state) == "wait":
+                boot_ok = self.paint_boot()
+                self.last_pid = None
+                self.need_repaint = not boot_ok
+            else:
+                # Somebody is logged in (or logging in) on tty1, e.g. because the
+                # service was restarted: leave the screen alone until the next prompt.
+                self.active = False
+                self.last_pid = pid
+                self.need_repaint = True
         next_tick = time.monotonic() + REFRESH
 
         while not self.stop:
             pid, unit_state = getty_info()
             phase = getty_phase(pid, unit_state)
+            self.getty_pid = pid
             now = time.monotonic()
 
             if phase == "wait":
@@ -2857,19 +3077,62 @@ UNIT_EOF
   fi
 }
 
+display_manager_claims_tty1() {
+  # GDM (und je nach Version SDDM) belegt tty1 und steht im Konflikt mit getty@tty1:
+  # ein Start von getty@tty1 - auch ueber Wants= des Dashboards - beendet dann die
+  # grafische Sitzung.
+  systemctl show display-manager.service -p Conflicts --value 2>/dev/null | \
+    tr ' ' '\n' | grep -x 'getty@tty1.service' >/dev/null || return 1
+  if systemctl is-active --quiet display-manager.service; then return 0; fi
+  [[ "$(systemctl get-default 2>/dev/null || true)" == "graphical.target" ]]
+}
+
+tty1_session_active() {
+  # Laeuft auf tty1 mehr als der Login-Prompt (angemeldete Sitzung)?
+  local procs
+  procs="$(ps -t tty1 -o comm= 2>/dev/null || true)"
+  grep -qvxE '[[:space:]]*(\(agetty\)|agetty|login)?[[:space:]]*' <<< "$procs"
+}
+
+foreign_getty_execstart() {
+  # Gibt fremde Konfigurationen aus, die fuer getty@tty1 ein eigenes ExecStart setzen
+  # (z. B. Autologin aus "systemctl edit getty@tty1").
+  local f
+  for f in /etc/systemd/system/getty@tty1.service /etc/systemd/system/getty@.service \
+           /etc/systemd/system/getty@tty1.service.d/*.conf /etc/systemd/system/getty@.service.d/*.conf; do
+    [[ -f "$f" && "$f" != "$GETTY_DROPIN" ]] || continue
+    if grep -qE '^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*[^[:space:]]' "$f"; then
+      printf '%s\n' "$f"
+    fi
+  done
+}
+
+install_getty_dropin() {
+  local foreign
+  foreign="$(foreign_getty_execstart | paste -sd' ' -)"
+  install -d -m 0755 "$GETTY_DROPIN_DIR"
+  {
+    printf '[Service]\n'
+    if [[ -z "$foreign" ]]; then
+      printf 'ExecStart=\n'
+      printf 'ExecStart=-/usr/sbin/agetty --noreset --noclear --issue-file=/dev/null - linux\n'
+    fi
+    printf 'TTYVTDisallocate=no\n'
+    printf 'TTYVHangup=no\n'
+  } > "$GETTY_DROPIN"
+  chmod 0644 "$GETTY_DROPIN"
+  if [[ -n "$foreign" ]]; then
+    warn "Vorhandener agetty-Aufruf bleibt aktiv (${foreign}). Bei Autologin erscheint der Infokasten nicht, da tty1 dann dauerhaft angemeldet ist."
+  fi
+}
+
 info "systemd-Unit wird installiert: ${DASHBOARD_UNIT}"
 install_dashboard_unit
 
-info "agetty-Drop-in wird installiert: ${GETTY_DROPIN}"
-install -d -m 0755 "$GETTY_DROPIN_DIR"
-cat > "$GETTY_DROPIN" <<'DROPIN_EOF'
-[Service]
-ExecStart=
-ExecStart=-/usr/sbin/agetty --noreset --noclear --issue-file=/dev/null - linux
-TTYVTDisallocate=no
-TTYVHangup=no
-DROPIN_EOF
-chmod 0644 "$GETTY_DROPIN"
+DASHBOARD_ENABLED=1
+if display_manager_claims_tty1; then
+  DASHBOARD_ENABLED=0
+fi
 
 info "Kernel-Check wird installiert: ${KERNEL_CHECK_BIN}"
 cat > "$KERNEL_CHECK_BIN" <<'KERNEL_CHECK_EOF'
@@ -2899,7 +3162,8 @@ STATE_FILE = os.path.join(STATE_DIR, "kernel-check.json")
 ENV = dict(os.environ, LC_ALL="C")
 
 RELEASE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-(\d+)(?:-[A-Za-z0-9_.+-]+)?$")
-PKG_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-(\d+)")
+# Metapakete: "6.8.0-163.163", bis Ubuntu 22.04 jedoch "5.15.0.217.182"
+PKG_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)[-.](\d+)")
 META_RE = re.compile(
     r"^linux-(?:image-)?(?:generic|virtual|lowlatency|kvm|oem|raspi|realtime|aws|azure|gcp|oracle)"
     r"(?:-(?:hwe-)?[0-9]+(?:\.[0-9]+)*(?:-edge)?)?$"
@@ -3077,21 +3341,38 @@ WantedBy=timers.target
 KERNEL_TIMER_EOF
 chmod 0644 "$KERNEL_CHECK_TIMER"
 
-# Falls getty@tty1 frueher maskiert wurde, Maskierung entfernen
-if [[ -e /etc/systemd/system/getty@tty1.service || -L /etc/systemd/system/getty@tty1.service ]]; then
-  rm -f /etc/systemd/system/getty@tty1.service
+if [[ $DASHBOARD_ENABLED -eq 1 ]]; then
+  info "agetty-Drop-in wird installiert: ${GETTY_DROPIN}"
+  install_getty_dropin
+  # Falls getty@tty1 frueher maskiert wurde, Maskierung entfernen. unmask loescht nur
+  # den Symlink auf /dev/null; eine eigene Unit unter diesem Namen bleibt erhalten.
+  systemctl unmask getty@tty1.service >/dev/null 2>&1 || true
+  systemctl daemon-reload
+  systemctl enable getty@tty1.service >/dev/null
+  systemctl enable prelogin-dashboard.service >/dev/null
+else
+  # Aktivierung einer frueheren sysinfo-Version zuruecknehmen
+  rm -f "$GETTY_DROPIN"
+  systemctl daemon-reload
+  systemctl disable --now prelogin-dashboard.service >/dev/null 2>&1 || true
 fi
-systemctl unmask getty@tty1.service >/dev/null 2>&1 || true
-systemctl daemon-reload
-systemctl enable getty@tty1.service >/dev/null
-systemctl enable prelogin-dashboard.service >/dev/null
 systemctl enable --now sysinfo-kernel-check.timer >/dev/null 2>&1 || true
 
-info "Getty und Dashboard werden neu gestartet ..."
-best_effort "getty@tty1 Neustart" systemctl restart getty@tty1.service
-systemctl restart prelogin-dashboard.service
-sleep 2
-if systemctl is-active --quiet prelogin-dashboard.service; then
+if [[ $DASHBOARD_ENABLED -eq 1 ]]; then
+  if tty1_session_active; then
+    info "Auf tty1 ist eine Sitzung aktiv - getty@tty1 wird nicht neu gestartet. Der Infokasten erscheint nach dem Abmelden."
+  else
+    info "Getty wird neu gestartet ..."
+    best_effort "getty@tty1 Neustart" systemctl restart getty@tty1.service
+  fi
+  info "Dashboard wird neu gestartet ..."
+  systemctl restart prelogin-dashboard.service
+  sleep 2
+fi
+if [[ $DASHBOARD_ENABLED -eq 0 ]]; then
+  warn "Der Display-Manager nutzt tty1 (Konflikt mit getty@tty1) - der Infokasten wird nicht aktiviert, um die grafische Sitzung nicht zu beenden."
+  info "Fuer den Infokasten auf Konsolenbetrieb umstellen (sudo systemctl set-default multi-user.target), neu starten und das Skript erneut ausfuehren."
+elif systemctl is-active --quiet prelogin-dashboard.service; then
   ok "Infokasten ist aktiv auf tty1 (vor dem Login)."
   EFFECTIVE_EXEC="$(systemctl show prelogin-dashboard.service -p ExecStart --value 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n1 || true)"
   if [[ -n "$EFFECTIVE_EXEC" && "$EFFECTIVE_EXEC" != "$DASHBOARD_BIN" ]]; then
@@ -3108,7 +3389,9 @@ if systemctl start sysinfo-kernel-check.service; then
 else
   warn "Kernel-Check konnte nicht ausgefuehrt werden - der Timer bleibt aktiv."
 fi
-ok "Infokasten vor dem Login installiert."
+if [[ $DASHBOARD_ENABLED -eq 1 ]]; then
+  ok "Infokasten vor dem Login installiert."
+fi
 
 # ---------------------------------------------------------------------------
 # Zusammenfassung
@@ -3120,7 +3403,7 @@ printf '  Neuester Kernel:  %s\n' "$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V
 if [[ $NVIDIA_PRESENT -eq 1 ]]; then
   GPU_GEN_SUM="$(for a in "${GPU_ARCHES[@]}"; do arch_label "$a"; done | awk '!seen[$0]++' | paste -sd/ -)"
   printf '  GPU-Generation:   %s\n' "${GPU_GEN_SUM:-unbekannt}"
-  printf '  NVIDIA-Treiber:   %s\n' "${DRIVER_PKG:-nicht installiert (keine kompatible Version)}"
+  printf '  NVIDIA-Treiber:   %s\n' "${DRIVER_PKG:-nicht installiert (${DRIVER_SKIP_REASON})}"
   printf '  Treiber aktiv:    %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
 fi
 CUDA_SUM="$(detect_installed_cuda_version || true)"
