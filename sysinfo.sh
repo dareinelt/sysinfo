@@ -33,6 +33,8 @@ MAX_DRIVER_BRANCH=9999
 OPEN_OK=1
 DRIVER_PKG=""
 DRIVER_BRANCH=""
+DRIVER_FLAVOUR=""
+SIGNED_MODULES_META=""
 CUDA_TOOLKIT_OK=0
 CUDA_VERSION=""
 CUDA_TOOLKIT_PKG=""
@@ -502,6 +504,66 @@ driver_branch_of() {
   fi
 }
 
+secureboot_enabled() {
+  # 0 = UEFI-Secure Boot ist aktiv (Test: SYSINFO_TEST_SECUREBOOT=1/0)
+  if [[ -n "${SYSINFO_TEST_SECUREBOOT:-}" ]]; then
+    [[ "$SYSINFO_TEST_SECUREBOOT" == "1" ]] && return 0
+    return 1
+  fi
+  local f sb=""
+  for f in /sys/firmware/efi/efivars/SecureBoot-*; do
+    [[ -r "$f" ]] || continue
+    sb="$(od -An -t u1 -N 5 "$f" 2>/dev/null | awk '{print $5}')"
+    [[ "$sb" == "1" ]] && return 0
+    [[ -n "$sb" ]] && return 1
+  done
+  if command -v mokutil >/dev/null 2>&1; then
+    local out
+    out="$(mokutil --sb-state 2>/dev/null || true)"
+    if grep -qi 'SecureBoot enabled' <<< "$out"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+nvidia_driver_flavour() {
+  # $1 = Treiberpaket, $2 = Branch -> "580" bzw. "580-open" (Namensbestandteil der
+  # vorgebauten Module: linux-modules-nvidia-<flavour>-<kernel-flavour>)
+  if [[ "$1" == *-open ]]; then
+    echo "${2}-open"
+  else
+    echo "${2}"
+  fi
+}
+
+find_signed_nvidia_modules_meta() {
+  # Sucht das Metapaket fuer vorgebaute, von Canonical signierte Kernelmodule
+  # (z. B. linux-modules-nvidia-580-generic), das nvidia-dkms-<flavour> bereitstellt
+  # und die Module fuer den laufenden Kernel (linux-modules-nvidia-<flavour>-<uname -r>)
+  # enthaelt. Gibt nichts aus, wenn fuer den Kernel keine vorgebauten Module existieren.
+  local flavour="$1" abi_pkg="$2"
+  local pkg cand info
+  local -a candidates=("linux-modules-nvidia-${flavour}-generic")
+  LC_ALL=C apt-cache show "$abi_pkg" >/dev/null 2>&1 || return 0
+  while read -r pkg _; do
+    if [[ -n "$pkg" && "$pkg" != "linux-modules-nvidia-${flavour}-generic" && "$pkg" != "$abi_pkg" ]]; then
+      candidates+=("$pkg")
+    fi
+  done < <(LC_ALL=C apt-cache search --names-only "^linux-modules-nvidia-${flavour}-" 2>/dev/null | LC_ALL=C sort)
+  for pkg in "${candidates[@]}"; do
+    [[ "$pkg" == "$abi_pkg" ]] && continue
+    cand="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ && !c {print $2; c=1}')"
+    [[ -n "$cand" && "$cand" != "(none)" ]] || continue
+    info="$(LC_ALL=C apt-cache show "${pkg}=${cand}" 2>/dev/null || true)"
+    grep -qE "^Provides:.*nvidia-dkms-${flavour}([ ,(]|$)" <<< "$info" || continue
+    grep -qE "^Depends:.*${abi_pkg}([ ,(]|$)" <<< "$info" || continue
+    printf '%s\n' "$pkg"
+    return 0
+  done
+  return 0
+}
+
 plan_nvidia_driver() {
   # Erkennt GPU-Generationen und waehlt die passende Treiberversion (DRIVER_PKG/DRIVER_BRANCH).
   detect_nvidia_gpus
@@ -555,6 +617,18 @@ plan_nvidia_driver() {
     fi
   else
     warn "Keine zur GPU-Generation passende Treiberversion in den Paketquellen gefunden (max. zulaessiger Branch: ${MAX_DRIVER_BRANCH}; empfohlen war ${rec:-unbekannt}). NVIDIA-Treiberinstallation wird uebersprungen."
+  fi
+
+  DRIVER_FLAVOUR=""
+  SIGNED_MODULES_META=""
+  if [[ -n "$DRIVER_PKG" && -n "$DRIVER_BRANCH" ]]; then
+    DRIVER_FLAVOUR="$(nvidia_driver_flavour "$DRIVER_PKG" "$DRIVER_BRANCH")"
+    SIGNED_MODULES_META="$(find_signed_nvidia_modules_meta "$DRIVER_FLAVOUR" "linux-modules-nvidia-${DRIVER_FLAVOUR}-$(uname -r)")"
+    if [[ -n "$SIGNED_MODULES_META" ]]; then
+      info "Kernelmodule: vorgebaut und von Canonical signiert (${SIGNED_MODULES_META} fuer Kernel $(uname -r)) - Secure-Boot-tauglich, kein DKMS erforderlich."
+    elif secureboot_enabled; then
+      warn "Secure Boot ist aktiv, aber fuer Kernel $(uname -r) gibt es keine vorgebauten signierten NVIDIA-Module - das DKMS-Modul wird mit einem lokalen MOK signiert und muss nach dem Neustart im MokManager bestaetigt werden."
+    fi
   fi
 }
 
@@ -657,6 +731,11 @@ plan_cuda_toolkit() {
 print_nvidia_plan() {
   if [[ -n "$DRIVER_PKG" ]]; then
     ok "Treiber: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
+    if [[ -n "$SIGNED_MODULES_META" ]]; then
+      ok "Kernelmodule: ${SIGNED_MODULES_META} (vorgebaut, Canonical-signiert, Secure-Boot-tauglich; kein DKMS)"
+    elif secureboot_enabled; then
+      warn "Kernelmodule: keine vorgebauten signierten Module fuer Kernel $(uname -r) - DKMS-Modul benoetigt MOK-Enrollment (Secure Boot aktiv)"
+    fi
   else
     warn "Treiber: keine kompatible Version in den Paketquellen (max. Branch ${MAX_DRIVER_BRANCH})"
   fi
@@ -748,9 +827,24 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
   plan_nvidia_driver
 
   if [[ -n "$DRIVER_PKG" ]]; then
-    info "NVIDIA-Treiber wird installiert: ${DRIVER_PKG} ..."
-    apt_install "$DRIVER_PKG"
-    ok "NVIDIA-Treiber installiert: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
+    if [[ -n "$SIGNED_MODULES_META" ]]; then
+      info "NVIDIA-Treiber wird mit vorgebauten, signierten Kernelmodulen installiert: ${DRIVER_PKG} + ${SIGNED_MODULES_META} ..."
+      # Beide in einem apt-Aufruf: das Metapaket stellt nvidia-dkms-<Branch> bereit,
+      # daher wird das echte DKMS-Paket (Module nur mit lokalem MOK signiert, unter
+      # Secure Boot ohne Enrollment abgelehnt) gar nicht erst installiert.
+      apt_install "$DRIVER_PKG" "$SIGNED_MODULES_META"
+      DKMS_PKG="nvidia-dkms-${DRIVER_FLAVOUR}"
+      if [[ "$(dpkg-query -W -f='${Status}' "$DKMS_PKG" 2>/dev/null || true)" == "install ok installed" ]]; then
+        # DKMS-Module liegen in updates/dkms und verdecken die signierten Module
+        info "DKMS-Paket ${DKMS_PKG} wird entfernt, damit die vorgebauten signierten Module aktiv werden ..."
+        apt-get "${APT_OPTS[@]}" remove "$DKMS_PKG"
+      fi
+      ok "NVIDIA-Treiber installiert: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH}, Kernelmodule ${SIGNED_MODULES_META})"
+    else
+      info "NVIDIA-Treiber wird installiert: ${DRIVER_PKG} ..."
+      apt_install "$DRIVER_PKG"
+      ok "NVIDIA-Treiber installiert: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
+    fi
   else
     warn "NVIDIA-Treiberinstallation uebersprungen (keine passende Treiberversion fuer die GPU-Generation)."
   fi
@@ -787,7 +881,9 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
     warn "CUDA-Toolkit wird nicht installiert: ${CUDA_SKIP_REASON}."
   fi
 
-  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+  # Abfrageform nutzen: ein blosses "nvidia-smi" kann trotz funktionierendem Treiber
+  # mit Exit-Code 14 enden (z. B. "WARNING: infoROM is corrupted"), die Query liefert 0.
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader >/dev/null 2>&1; then
     ok "NVIDIA-Treiber ist aktiv: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n1)"
   else
     warn "NVIDIA-Treiber ist nach der Installation noch nicht geladen - Neustart erforderlich."
