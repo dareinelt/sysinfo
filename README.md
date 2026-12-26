@@ -50,7 +50,7 @@ cd sysinfo
 sudo ./sysinfo.sh
 ```
 
-Am Ende wird ein Neustart empfohlen/erforderlich, falls Kernel, Treiber oder Firmware aktualisiert wurden. Optional kann das Skript direkt neu starten:
+Im Terminal begleitet der [Installationsassistent](#installationsassistent) den gesamten Ablauf. Am Ende wird ein Neustart empfohlen/erforderlich, falls Kernel, Treiber oder Firmware aktualisiert wurden. Optional kann das Skript direkt neu starten:
 
 ```bash
 sudo ./sysinfo.sh --reboot
@@ -63,7 +63,29 @@ sudo ./sysinfo.sh --reboot
 | `--reboot` | System nach erfolgreichem Abschluss automatisch neu starten |
 | `--skip-firmware` | Firmwareaktualisierung über `fwupd`/LVFS überspringen |
 | `--dry-run` | GPU-Generation erkennen und anzeigen, welche Treiber-/CUDA-Version installiert würde – ohne Änderungen am System |
+| `--no-ui` | Einfache Textausgabe statt des Assistenten |
 | `-h`, `--help` | Hilfe anzeigen |
+
+### Installationsassistent
+
+![Installationsassistent während der Treiberinstallation: Ablauf, aktueller Vorgang, laufende Downloads und Protokoll](docs/screenshot-assistant.png)
+
+*Aufnahme aus einer Testumgebung (Ubuntu 26.04, echte Downloads, simulierte GPU).*
+
+Beim Aufruf in einem Terminal öffnet sich ein Vollbild-Assistent (Python 3, nur Standardbibliothek; keine zusätzlichen Pakete):
+
+- **Startseite:** erkanntes System, geplante Schritte und die Optionen Geräte-Firmware (`F`) und automatischer Neustart (`N`). `Enter` startet sofort, sonst beginnt die Installation nach 20 Sekunden von selbst; eine beliebige Taste hält den Countdown an. Bei `--dry-run` entfällt die Startseite.
+- **Ablauf:** alle Schritte und Aufgaben mit Status (wartet, läuft, fertig, Hinweis, entfällt, Fehler) und Dauer, dazu der Gesamtfortschritt. Er ist nach typischer Dauer gewichtet und damit ein Näherungswert.
+- **Aktueller Vorgang:** was gerade geschieht, z. B. `Entpacken: libnvidia-gl-620`, Fortschritt in Prozent, `105 von 184 Paketen fertig` und Speicherbedarf. Angezeigt wird auch, wenn die Paketverwaltung durch einen anderen Prozess gesperrt ist (z. B. `unattended-upgrades`) oder länger keine Ausgabe kam.
+- **Downloads:** Gesamtmenge, Geschwindigkeit samt Verlauf, Restzeit und Dateianzahl sowie jede laufende Datei mit Größe und Prozentwert – für apt, Snap, `fwupd` und die Abrufe aus dem NVIDIA-CUDA-Repository, soweit das jeweilige Programm die Werte meldet.
+- **Protokoll:** die letzten Ausgaben; `L` öffnet das vollständige, blätterbare Protokoll.
+- **Abschluss:** Ergebnis je Schritt, Zusammenfassung, Hinweise bzw. Fehler mit den letzten Ausgaben und auf Wunsch der Neustart (`N`). Mit `--reboot` startet das System nach 15 Sekunden neu, `Esc` hält das an. Eine Kurzfassung bleibt nach dem Beenden im Terminal stehen.
+
+**Abbrechen** (`Strg+C` oder `Q`, mit Rückfrage): Downloads werden sofort angehalten. Eine laufende Paketinstallation wird erst abgeschlossen, damit keine halb installierten Pakete zurückbleiben. Danach kann das Skript jederzeit erneut gestartet werden.
+
+**Verbindungsabbruch:** Bricht z. B. die SSH-Verbindung ab, läuft die Installation im Hintergrund weiter; der Stand lässt sich mit `sudo tail -f /var/log/sysinfo-install.log` verfolgen.
+
+Ohne Terminal (Pipe, Cron, Ansible), bei `TERM=dumb`, ohne UTF-8 oder mit `--no-ui` erscheint die einfache Textausgabe ohne Rückfragen. Die Darstellung passt sich der Fenstergröße an (mindestens 48x14 Zeichen, mit Ablaufliste ab 76 Spalten).
 
 ### GPU-Generation, Treiber und CUDA-Toolkit
 
@@ -195,4 +217,4 @@ sudo systemctl restart getty@tty1.service
 
 ## Logging
 
-Alle Schritte werden nach `/var/log/sysinfo-install.log` geschrieben. Das Skript ist idempotent und kann erneut ausgeführt werden.
+Alle Schritte werden nach `/var/log/sysinfo-install.log` geschrieben (mit Assistent ohne Fortschrittszeilen und Steuerzeichen). Das Skript ist idempotent und kann erneut ausgeführt werden.
