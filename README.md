@@ -132,7 +132,7 @@ Ein Update durch `sysinfo.sh` lässt solche Erweiterungen unangetastet:
 
 Auf Systemen mit mehreren NVIDIA-Grafikkarten werden alle GPUs über `nvidia-smi` erfasst. Die Kopfzeile zeigt die Anzahl und das Modell sowie das gesamte VRAM; darunter erhält jede GPU einen eigenen Eintrag `GPU 0`, `GPU 1`, … mit Auslastung, VRAM, PCIe-Link und Temperatur. Die separate Zeile `GPU-Temperatur` entfällt in diesem Fall, da die Temperatur je GPU in der jeweiligen Zeile erscheint.
 
-Der PCIe-Link wird je GPU als maximal mögliche Anbindung angezeigt (z. B. `PCIe 3.0 x16`, `PCIe 4.0 x8`), ermittelt aus `nvidia-smi` (`pcie.link.gen.max`/`pcie.link.width.max`) mit Fallback auf `/sys/bus/pci/devices/<bus>/max_link_speed` bzw. `max_link_width`. Bei einer einzelnen GPU steht der Link in der Treiberzeile (`Treiber … · CUDA … · PCIe … · … GiB VRAM`).
+Der PCIe-Link wird je GPU als maximal mögliche Anbindung angezeigt (z. B. `PCIe 3.0 x16`, `PCIe 4.0 x8`), ermittelt aus `/sys/bus/pci/devices/<bus>/max_link_speed` bzw. `max_link_width`. Dabei wird nicht nur die GPU selbst, sondern der gesamte PCIe-Pfad bis zum Root-Port berücksichtigt: Maßgeblich ist der kleinste Wert aller beteiligten Geräte, sodass eine x16-fähige Karte in einem x4-Slot korrekt als `PCIe 3.0 x4` erscheint. Steht sysfs nicht zur Verfügung, wird auf `nvidia-smi` (`pcie.link.gen.max`/`pcie.link.width.max`) zurückgegriffen. Bei einer einzelnen GPU steht der Link in der Treiberzeile (`Treiber … · CUDA … · PCIe … · … GiB VRAM`).
 
 **Gleiche Modelle:** Die Kopfzeile fasst identische Karten zusammen (z. B. `2x NVIDIA RTX A5000`), jede GPU erhält eine kompakte Zeile mit Auslastung, VRAM, PCIe-Link und Temperatur.
 

@@ -1256,23 +1256,47 @@ def pcie_link_text(gen, width):
 
 
 def read_pcie_link_from_sysfs(bus_id):
-    """Maximum PCIe link from sysfs, used when nvidia-smi does not report it."""
+    """Maximum possible PCIe link from sysfs.
+
+    The GPU's own max_link_* attributes only describe its capability (e.g. x16)
+    even when it is plugged into a x4 slot.  The usable link is limited by the
+    weakest component in the path, so take the minimum over the GPU and all
+    upstream PCIe bridges/root ports.
+    """
     if not bus_id:
         return None
     dev_name = bus_id.strip()
     if re.match(r"^[0-9A-Fa-f]{8}:", dev_name):
         dev_name = dev_name[4:]
-    path = f"/sys/bus/pci/devices/{dev_name}"
-    try:
-        with open(f"{path}/max_link_speed", "r", encoding="ascii") as f:
-            speed = f.read().strip()
-        with open(f"{path}/max_link_width", "r", encoding="ascii") as f:
-            width = int(f.read().strip())
-    except (OSError, ValueError):
+    path = os.path.realpath(f"/sys/bus/pci/devices/{dev_name}")
+    if not os.path.isdir(path):
         return None
-    match = re.match(r"([0-9.]+)\s*GT/s", speed)
-    gen = PCIE_GEN_BY_RATE.get(match.group(1)) if match else None
-    if gen and width > 0:
+    devices_root = os.path.realpath("/sys/devices")
+    gen = None
+    width = None
+    cur = path
+    while cur == devices_root or cur.startswith(devices_root + os.sep):
+        try:
+            with open(os.path.join(cur, "max_link_speed"), "r", encoding="ascii") as f:
+                speed = f.read().strip()
+            match = re.match(r"([0-9.]+)\s*GT/s", speed)
+            cur_gen = PCIE_GEN_BY_RATE.get(match.group(1)) if match else None
+            if cur_gen and (gen is None or cur_gen < gen):
+                gen = cur_gen
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(cur, "max_link_width"), "r", encoding="ascii") as f:
+                cur_width = int(f.read().strip())
+            if cur_width > 0 and (width is None or cur_width < width):
+                width = cur_width
+        except (OSError, ValueError):
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if gen and width:
         return f"PCIe {gen}.0 x{width}"
     return None
 
@@ -1324,11 +1348,11 @@ def read_gpus():
         bus_id = ""
         if len(parts) >= 9:
             bus_id = parts[6]
-            pcie = pcie_link_text(parts[7], parts[8])
         if len(parts) >= 10:
             power = num(parts[9])
-        if not pcie:
-            pcie = read_pcie_link_from_sysfs(bus_id)
+        pcie = read_pcie_link_from_sysfs(bus_id)
+        if not pcie and len(parts) >= 9:
+            pcie = pcie_link_text(parts[7], parts[8])
         gpus.append({
             "name": name,
             "util": num(parts[1]),
