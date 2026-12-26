@@ -7,10 +7,14 @@
 # GPU-Generation (Pascal, Volta, Turing, Ampere, Ada, Hopper, Blackwell -
 # inkl. Tesla- und Quadro-Karten) und verhindert inkompatible Kombinationen.
 #
-# Nutzung: sudo ./sysinfo.sh [--reboot] [--skip-firmware] [--dry-run]
+# Im Terminal begleitet ein Vollbild-Assistent den Ablauf (Schritte, Fortschritt,
+# Downloads, Protokoll); ohne Terminal oder mit --no-ui erscheint einfache Textausgabe.
+#
+# Nutzung: sudo ./sysinfo.sh [--reboot] [--skip-firmware] [--dry-run] [--no-ui]
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true)"
 readonly LOG_FILE="/var/log/sysinfo-install.log"
 readonly DASHBOARD_BIN="/usr/local/bin/prelogin-dashboard.py"
 readonly DASHBOARD_UNIT="/etc/systemd/system/prelogin-dashboard.service"
@@ -23,6 +27,7 @@ readonly KERNEL_CHECK_TIMER="/etc/systemd/system/sysinfo-kernel-check.timer"
 OPT_REBOOT=0
 OPT_SKIP_FIRMWARE=0
 OPT_DRY_RUN=0
+OPT_NO_UI=0
 REBOOT_RECOMMENDED=0
 NVIDIA_PRESENT=0
 
@@ -57,6 +62,7 @@ Optionen:
   --skip-firmware  Firmwareaktualisierung ueber fwupd/LVFS ueberspringen
   --dry-run        Nur erkennen und anzeigen, welche GPU-Generation erkannt wurde
                    und welche Treiber-/CUDA-Version installiert wuerde (keine Aenderungen)
+  --no-ui          Einfache Textausgabe statt des Assistenten im Terminal
   -h, --help       Diese Hilfe anzeigen
 
 Das Skript fuehrt folgende Schritte aus:
@@ -75,6 +81,7 @@ for arg in "$@"; do
     --reboot) OPT_REBOOT=1 ;;
     --skip-firmware) OPT_SKIP_FIRMWARE=1 ;;
     --dry-run) OPT_DRY_RUN=1 ;;
+    --no-ui) OPT_NO_UI=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unbekannte Option: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -95,12 +102,1609 @@ if [[ "${ID:-}" != "ubuntu" && "${ID_LIKE:-}" != *debian* && "${ID_LIKE:-}" != *
   echo "Warnung: ${PRETTY_NAME:-Unbekanntes System} ist kein Ubuntu-System - Ablauf wird trotzdem versucht." >&2
 fi
 
-# Logging: Konsole + Logdatei
 mkdir -p "$(dirname "$LOG_FILE")"
-exec > >(tee -a "$LOG_FILE") 2>&1
+
+# ---------------------------------------------------------------------------
+# Assistent im Terminal
+# ---------------------------------------------------------------------------
+# Der Assistent (Python) startet dieses Skript erneut als Arbeitsprozess und setzt dabei
+# SYSINFO_UI_FD: Ueber diesen Statuskanal melden ui_event/ui_task und apt den Fortschritt.
+UI_FD="${SYSINFO_UI_FD:-}"
+unset SYSINFO_UI_FD
+if [[ -n "$UI_FD" ]] && ! { [[ "$UI_FD" =~ ^[0-9]+$ ]] && { true 1>&"$UI_FD"; } 2>/dev/null; }; then
+  UI_FD=""
+fi
+
+ui_event() {
+  # Meldung an den Assistenten: "@<Art><Tab><Feld>..." (ohne Assistent wirkungslos)
+  [[ -n "$UI_FD" ]] || return 0
+  local IFS=$'\t'
+  local fields=("${@//[$'\t\r\n']/ }")
+  printf '@%s\n' "${fields[*]}" 1>&"$UI_FD" 2>/dev/null || true
+}
+ui_task() { ui_event task "$1"; }   # beginnt eine Aufgabe und schliesst die vorherige ab
+ui_skip() { ui_event skip "$1"; }
+
+ui_usable() {
+  (( OPT_NO_UI == 0 )) && [[ -z "$UI_FD" && -t 0 && -t 1 && -n "${TERM:-}" && "${TERM:-}" != "dumb" ]] || return 1
+  [[ -f "$SCRIPT_PATH" && -r "$SCRIPT_PATH" ]] || return 1
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    ""|C|POSIX|*[Uu][Tt][Ff]8*|*[Uu][Tt][Ff]-8*) ;;
+    *) return 1 ;;
+  esac
+  python3 -I -c 'import codecs, fcntl, pty, select, subprocess, termios, textwrap, tty, unicodedata' 2>/dev/null
+}
+
+write_ui_script() {
+  cat > "$1" <<'ASSISTANT_EOF'
+#!/usr/bin/env python3
+"""Installationsassistent von sysinfo: Vollbild-Oberflaeche fuer das Terminal.
+
+Aufruf (durch sysinfo.sh):
+  assistent.py --log DATEI [--unlink] [--reboot] [--skip-firmware] [--dry-run] -- <Skript> [Argumente]
+
+Der Assistent startet sysinfo.sh erneut als Arbeitsprozess an einem eigenen
+Pseudo-Terminal und wertet zwei Kanaele aus:
+
+  * die Ausgabe am Pseudo-Terminal (Protokoll; apt nennt dort jede geladene Datei
+    mit Groesse und Geschwindigkeit) - sie wird bereinigt in die Logdatei geschrieben,
+  * den Statuskanal SYSINFO_UI_FD mit "@..."-Zeilen des Skripts (Aufgaben, Hinweise,
+    Zusammenfassung) und den Zeilen "dlstatus:"/"pmstatus:" von apt (APT::Status-Fd).
+
+Der Arbeitsprozess laeuft in einer eigenen Sitzung: Ein Verbindungsabbruch (SSH) oder
+ein Fehler in der Darstellung beendet die Installation nicht.
+"""
+
+import codecs
+import collections
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+import traceback
+import tty
+import unicodedata
+
+EVENT_FD = 60               # Nummer des Statuskanals im Arbeitsprozess
+WORKER_SIZE = (50, 250)     # breit genug, damit apt alle parallelen Downloads nennt
+FRAME_TIME = 0.125
+START_COUNTDOWN = 20
+REBOOT_COUNTDOWN = 15
+MIN_SIZE = (48, 14)
+
+C_RESET = "\x1b[0m"
+S_BORDER = "96"
+S_TITLE = "1;96"
+S_LABEL = "1;97"
+S_DIM = "90"
+S_GOOD = "92"
+S_WARN = "93"
+S_BAD = "91"
+S_KEY = "1;93"
+
+# (Schritt, [(Aufgabe, Bezeichnung, Gewicht im Gesamtfortschritt)])
+PLAN_RUN = [
+    ("Systemaktualisierung", [
+        ("lists", "Paketlisten", 4),
+        ("upgrade", "System-Upgrade", 28),
+        ("snap", "Snap-Pakete", 5),
+        ("cleanup", "Aufräumen", 2)]),
+    ("Treiberinstallation", [
+        ("base", "Basispakete", 8),
+        ("gpu", "GPU-Erkennung", 2),
+        ("driver", "NVIDIA-Treiber", 14),
+        ("cuda", "CUDA-Toolkit", 25),
+        ("gpucheck", "Treiberprüfung", 1)]),
+    ("Firmwareaktualisierung", [
+        ("fwmeta", "LVFS-Metadaten", 2),
+        ("fwscan", "Verfügbare Updates", 1),
+        ("fwupdate", "Geräte-Firmware", 5)]),
+    ("Infokasten vor dem Login", [
+        ("dashboard", "Dashboard", 1),
+        ("units", "systemd-Dienste", 1),
+        ("kcheck", "Kernel-Check", 1)]),
+]
+PLAN_DRY = [
+    ("Probelauf", [
+        ("lists", "Paketlisten", 5),
+        ("gpu", "GPU und Treiber", 3),
+        ("cuda", "CUDA-Toolkit", 2)]),
+]
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=>78cDEHM])")
+CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+SIZE = r"[\d.,'\u00a0\u202f]+ [kMGTPE]?B"
+RE_GET = re.compile(rf"^(Get|Hit|Ign|Err):(\d+) (\S+)\s+(.*?)(?: \[({SIZE})\])?$")
+RE_URL = re.compile(r"^((?:Get|Hit|Ign|Err):\d+) \S+")
+RE_PULSE = re.compile(r"\d{1,3}% ?\[")
+RE_ITEM = re.compile(rf"\[(\d+) ([^\[\]]+?) ({SIZE})(?:/({SIZE}) (\d+)%)?\]")
+RE_WAIT = re.compile(r"\[(Connecting to|Connected to|Waiting for headers)([^\]]*)\]")
+RE_RATE = re.compile(rf"\s({SIZE})/s(?:\s|$)")
+RE_NEED = re.compile(rf"^Need to get ({SIZE})(?:/{SIZE})? of archives")
+RE_SPACE = re.compile(rf"^After this operation, ({SIZE}) (of additional|disk space will be freed)")
+RE_COUNTS = re.compile(r"^(\d+) upgraded, (\d+) newly installed, (?:\d+ (?:reinstalled|downgraded), )*(\d+) to remove")
+RE_FETCHED = re.compile(rf"^Fetched ({SIZE}) in ")
+RE_LOCK = re.compile(r"Waiting for cache lock: (.*)")
+RE_OP = re.compile(r"^(Reading package lists|Building dependency tree|Reading state information)\.\.\. ?(\d+)%")
+RE_SNAP = re.compile(r"^(.+?)\s+(\d{1,3})%\s+([\d.]+[kMGT]?B/s)(?:\s+(\S+))?$")
+RE_SNAP_NAME = re.compile(r'^Download snap "([^"]+)"(?: \(([^)]+)\))?')
+RE_FWUPD = re.compile(r"^([^:]{3,40}?)…?: (\d{1,3})%$")
+
+PM_ACTIONS = [      # Reihenfolge zaehlt: laengere Anfaenge zuerst
+    ("Preparing to completely remove ", "Vollständiges Entfernen vorbereiten: "),
+    ("Preparing to configure ", "Konfiguration vorbereiten: "),
+    ("Preparing for removal of ", "Entfernen vorbereiten: "),
+    ("Preparing ", "Vorbereiten: "),
+    ("Unpacking ", "Entpacken: "),
+    ("Installing ", "Entpackt: "),
+    ("Configuring ", "Konfigurieren: "),
+    ("Installed ", "Installiert: "),
+    ("Completely removing ", "Vollständig entfernen: "),
+    ("Completely removed ", "Vollständig entfernt: "),
+    ("Removing ", "Entfernen: "),
+    ("Removed ", "Entfernt: "),
+    ("Noting disappearance of ", "Entfallen: "),
+    ("Running post-installation trigger ", "Trigger ausführen: "),
+    ("Running dpkg", "Paketinstallation wird gestartet"),
+]
+OP_TEXT = {
+    "Reading package lists": "Paketlisten werden eingelesen",
+    "Building dependency tree": "Abhängigkeiten werden berechnet",
+    "Reading state information": "Paketstatus wird eingelesen",
+}
+FWUPD_TEXT = {
+    "Decompressing": "Entpacken", "Loading": "Laden", "Restarting device": "Gerät wird neu gestartet",
+    "Reading": "Lesen", "Writing": "Schreiben", "Erasing": "Löschen", "Verifying": "Prüfen",
+    "Scheduling": "Einplanen", "Downloading": "Herunterladen", "Authenticating": "Anmelden",
+    "Waiting": "Warten",
+}
+
+
+# --- Text und Zahlen ---------------------------------------------------------
+
+def char_width(char):
+    if char < "\u0300":
+        return 1
+    if unicodedata.combining(char) or unicodedata.category(char) in ("Cf", "Me", "Mn"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
+def text_width(text):
+    return len(text) if text.isascii() else sum(char_width(c) for c in text)
+
+
+def clip(text, width):
+    if text_width(text) <= width:
+        return text
+    if width <= 0:
+        return ""
+    out, used = [], 0
+    for char in text:
+        used += char_width(char)
+        if used > width - 1:
+            break
+        out.append(char)
+    return "".join(out) + "…"
+
+
+def clean(text):
+    return CTRL_RE.sub("", ANSI_RE.sub("", text).replace("\t", "    "))
+
+
+def parse_size(text):
+    """apt-Groessenangabe ("1,234 kB", "12.3 MB") in Byte; Trennzeichen je nach Sprache."""
+    number, unit = text.rsplit(" ", 1)
+    number = re.sub(r"[.,'\u00a0\u202f](?=\d{3}(?:\D|$))", "", number).replace(",", ".")
+    try:
+        return float(number) * 1000 ** " kMGTPE".index(unit[:-1] or " ")
+    except ValueError:
+        return 0.0
+
+
+def fmt_bytes(value):
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if value < 999.5 or unit == "TB":
+            break
+        value /= 1000
+    digits = 1 if unit in ("MB", "GB", "TB") and value < 99.95 else 0
+    return f"{value:.{digits}f} {unit}".replace(".", ",")
+
+
+def fmt_time(seconds):
+    seconds = int(max(0, seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+# --- Zeichenflaeche ----------------------------------------------------------
+
+class Canvas:
+    """Zeichenflaeche aus Zellen; rows() liefert fertige ANSI-Zeilen."""
+
+    def __init__(self, width, height):
+        self.w, self.h = width, height
+        self.chars = [[" "] * width for _ in range(height)]
+        self.styles = [[""] * width for _ in range(height)]
+
+    def put(self, x, y, text, style="", maxw=None):
+        limit = self.w if maxw is None else min(self.w, x + maxw)
+        if not 0 <= y < self.h or x < 0 or x >= limit:
+            return x
+        for char in clip(text, limit - x):
+            width = char_width(char)
+            if width == 0:
+                continue
+            self.chars[y][x], self.styles[y][x] = char, style
+            if width == 2:
+                self.chars[y][x + 1], self.styles[y][x + 1] = "", style
+            x += width
+        return x
+
+    def segs(self, x, y, segments, maxw):
+        end = x + maxw
+        for text, style in segments:
+            x = self.put(x, y, text, style, end - x)
+        return x
+
+    def right(self, x_end, y, text, style=""):
+        self.put(x_end - text_width(text), y, text, style)
+
+    def frame(self, x, y, w, h):
+        for row in range(y, y + h):
+            self.put(x, row, "│", S_BORDER)
+            self.put(x + w - 1, row, "│", S_BORDER)
+        self.rule(x, y, w, "┌┐")
+        self.rule(x, y + h - 1, w, "└┘")
+
+    def rule(self, x, y, w, ends="├┤", title=""):
+        self.put(x, y, ends[0] + "─" * (w - 2) + ends[1], S_BORDER)
+        if title:
+            self.put(x + 2, y, f" {title} ", S_TITLE, w - 4)
+
+    def fill(self, x, y, w, h):
+        for row in range(y, y + h):
+            self.put(x, row, " " * w)
+
+    def rows(self):
+        out = []
+        for chars, styles in zip(self.chars, self.styles):
+            parts, current = [], None
+            for char, style in zip(chars, styles):
+                if style != current:
+                    parts.append(C_RESET if not style else f"\x1b[0;{style}m")
+                    current = style
+                parts.append(char)
+            out.append("".join(parts))
+        return out
+
+
+class Panel:
+    """Ausschnitt der Zeichenflaeche, der zeilenweise gefuellt wird."""
+
+    def __init__(self, canvas, x, y, w, h):
+        self.c, self.x, self.y, self.w, self.end = canvas, x, y, w, y + h
+
+    @property
+    def left(self):
+        return max(0, self.end - self.y)
+
+    def line(self, *segments, right=None):
+        if self.y < self.end:
+            width = self.w
+            if right:
+                reserve = text_width(right[0]) + 1
+                self.c.right(self.x + self.w, self.y, *right)
+                width -= reserve
+            self.c.segs(self.x, self.y, [s if isinstance(s, tuple) else (s, "") for s in segments], width)
+        self.y += 1
+
+    def wrapped(self, text, style="", indent=0, first=""):
+        lines = textwrap.wrap(text, max(10, self.w - indent), break_on_hyphens=False) or [""]
+        for i, part in enumerate(lines):
+            self.line((first.ljust(indent) if i == 0 else " " * indent, S_DIM), (part, style))
+
+
+# --- Zustand -----------------------------------------------------------------
+
+class Task:
+    def __init__(self, key, label, weight, step):
+        self.key, self.label, self.weight, self.step = key, label, weight, step
+        self.state = "wait"         # wait, run, ok, warn, skip, fail
+        self.frac, self.warned = 0.0, False
+        self.started = self.ended = None
+
+    @property
+    def closed(self):
+        return self.state not in ("wait", "run")
+
+    def elapsed(self):
+        return 0 if self.started is None else (self.ended or time.monotonic()) - self.started
+
+
+class Item:
+    """Eine Datei im Downloadbereich."""
+
+    def __init__(self, name, total=0.0, source=""):
+        self.name, self.total, self.source = name, total, source
+        self.cur, self.pct, self.state, self.note = 0.0, None, "active", ""
+        self.path = self.header = None      # nur curl: beobachtete Dateien
+
+    def poll(self):
+        """Fortschritt eines curl-Abrufs an der Zieldatei ablesen."""
+        try:
+            self.cur = float(os.path.getsize(self.path))
+            if not self.total:
+                with open(self.header, encoding="latin-1") as handle:
+                    sizes = re.findall(r"(?im)^content-length:\s*(\d+)", handle.read())
+                self.total = float(sizes[-1]) if sizes else 0.0
+        except OSError:
+            pass
+
+
+class State:
+    """Auswertung der beiden Kanaele des Arbeitsprozesses."""
+
+    def __init__(self, plan):
+        self.steps = [title for title, _ in plan]
+        self.tasks = [Task(key, label, weight, i)
+                      for i, (_, tasks) in enumerate(plan) for key, label, weight in tasks]
+        self.current = None
+        self.message = ""           # letzte Meldung des Skripts
+        self.warnings, self.summary, self.failure = [], [], None
+        self.reboot = False
+        self.log = collections.deque(maxlen=5000)
+        self.log_seq = 0
+        self.partial = ""           # angefangene Zeile, z. B. die Punkte eines DKMS-Laufs
+        self.last_output = time.monotonic()
+        self.total_bytes, self.total_files = 0.0, 0
+        self.rates = collections.deque(maxlen=240)
+        self.begin_apt("")
+
+    # Aufgaben
+
+    def begin_apt(self, kind):
+        self.apt = kind             # update, install oder leer (kein apt-Lauf)
+        self.phase = "resolve" if kind else ""
+        self.items = collections.OrderedDict()
+        self.dl_pct, self.dl_file, self.dl_files = 0.0, 0, 0
+        self.dl_need, self.dl_note, self.rate = 0.0, "", 0.0
+        self.pm_pct, self.pm_text = 0.0, ""
+        self.pkgs, self.pkgs_done, self.space = 0, set(), ""
+        self.detail, self.detail_pct = "", None
+        self.samples = collections.deque()
+
+    def close_task(self, state=None):
+        task = self.current
+        if task and not task.closed:
+            task.state = state or ("warn" if task.warned else "ok")
+            task.ended = time.monotonic()
+        self.current = None
+        self.begin_apt("")
+
+    def on_event(self, fields):
+        kind, args = fields[0], fields[1:] + ["", "", "", ""]
+        if kind == "task":
+            self.close_task()
+            for task in self.tasks:
+                if task.key == args[0]:
+                    task.state, task.started = "run", time.monotonic()
+                    self.current, self.message = task, ""
+        elif kind == "skip":
+            for task in self.tasks:
+                if task.key == args[0]:
+                    if task is self.current:
+                        self.close_task("skip")
+                    task.state = "skip"
+        elif kind == "apt":
+            self.begin_apt(args[0])
+        elif kind == "info":
+            self.message = args[0]
+        elif kind == "warn":
+            self.warnings.append(args[0])
+            if self.current:
+                self.current.warned = True
+        elif kind == "summary":
+            self.summary.append((args[0], args[1]))
+        elif kind == "reboot":
+            self.reboot = args[0] == "1"
+        elif kind == "fail":
+            self.failure = (args[0], args[1], args[2])
+        elif kind == "fetch":
+            item = Item(args[0])
+            item.path, item.header, item.source = args[1], args[2], args[3]
+            self.items["curl:" + args[0]] = item
+        elif kind == "fetched":
+            item = self.items.get("curl:" + args[0])
+            if item:
+                item.path = None
+                item.cur = item.total = float(args[2] or 0)
+                item.state = "done" if args[1] == "0" else "error"
+                item.note = "" if item.state == "done" else "fehlgeschlagen"
+                if item.state == "done":
+                    self.count_download(item.cur, 1)
+
+    def on_status(self, line):
+        if line.startswith("@"):
+            self.on_event(line[1:].split("\t"))
+            return
+        parts = line.split(":", 3)
+        if len(parts) < 4:
+            return
+        try:
+            pct = min(100.0, max(0.0, float(parts[2].replace(",", "."))))
+        except ValueError:
+            return
+        if parts[0] == "dlstatus":
+            self.phase = "download"
+            self.dl_pct = max(self.dl_pct, pct)
+            numbers = re.findall(r"\d+", parts[3])
+            if len(numbers) >= 2:
+                self.dl_file, self.dl_files = int(numbers[0]), int(numbers[1])
+        elif parts[0] == "pmstatus":
+            if self.phase != "install":
+                self.finish_items()
+                self.phase = "install"
+            self.pm_pct = pct
+            self.pm_text = parts[3]
+            for prefix, text in PM_ACTIONS:
+                if parts[3].startswith(prefix):
+                    self.pm_text = text + parts[3][len(prefix):]
+                    if prefix in ("Installed ", "Removed ", "Completely removed "):
+                        self.pkgs_done.add(parts[3][len(prefix):])
+                    break
+        elif parts[0] == "pmerror":
+            self.warnings.append(f"{parts[1]}: {parts[3]}")
+        self.update_fraction()
+
+    def update_fraction(self):
+        if not self.current:
+            return
+        if self.apt == "update":
+            # In der Aufgabe "cuda" ist das Neuladen der Paketlisten nur der Auftakt
+            frac = self.dl_pct / 100 * (1.0 if self.current.key == "lists" else 0.05)
+        elif self.phase == "install":
+            frac = 0.5 + self.pm_pct / 200
+        else:
+            frac = self.dl_pct / 200
+        self.current.frac = max(self.current.frac, min(1.0, frac))
+
+    def overall(self):
+        total = sum(t.weight for t in self.tasks)
+        done = sum(t.weight * (1.0 if t.closed else t.frac) for t in self.tasks)
+        return done / total
+
+    # Downloads
+
+    def count_download(self, size, files=0):
+        self.total_bytes += size
+        self.total_files += files
+
+    def finish_items(self):
+        for item in self.items.values():
+            if item.state == "active" and item.path is None:
+                item.state, item.cur = "done", item.total or item.cur
+
+    def loaded(self):
+        return sum(i.total or i.cur if i.state == "done" else i.cur
+                   for i in self.items.values() if i.note != "unverändert")
+
+    def sample_rate(self, now):
+        """Einmal je Sekunde: Geschwindigkeit bestimmen und fuer den Verlauf merken."""
+        for item in self.items.values():
+            if item.path:
+                item.poll()
+        loaded = self.loaded()
+        self.samples.append((now, loaded))
+        while now - self.samples[0][0] > 6:
+            self.samples.popleft()
+        active = self.phase == "download" or any(i.state == "active" for i in self.items.values())
+        span = now - self.samples[0][0]
+        measured = (loaded - self.samples[0][1]) / span if span >= 1 else 0.0
+        rate = (self.rate or max(0.0, measured)) if active else 0.0
+        if active or self.rates:
+            self.rates.append(rate)
+        return rate
+
+    # Ausgabe
+
+    def add_log(self, text):
+        level = ""
+        if text.startswith(("[FEHLER]", "E: ", "Err:")):
+            level = S_BAD
+        elif text.startswith(("[WARN]", "W: ")):
+            level = S_WARN
+        elif text.startswith("[ OK ]"):
+            level = S_GOOD
+        elif text.startswith("[INFO]"):
+            level = "96"
+        if text or (self.log and self.log[-1][0]):
+            self.log.append((text, level))
+            self.log_seq += 1
+
+    def on_line(self, text):
+        """Vollstaendige Ausgabezeile."""
+        self.partial = ""
+        if self.current and self.current.key.startswith("fw"):
+            match = RE_FWUPD.match(text)
+            if match:
+                self.on_firmware(match)
+                return
+        self.add_log(text)
+        if not self.apt:
+            return
+        match = RE_GET.match(text)
+        if match:
+            self.on_get(*match.groups())
+            return
+        match = RE_NEED.match(text)
+        if match:
+            self.dl_need = parse_size(match[1])
+            return
+        match = RE_COUNTS.match(text)
+        if match:
+            self.pkgs = sum(int(n) for n in match.groups())
+            return
+        match = RE_SPACE.match(text)
+        if match:
+            verb = "zusätzlich belegt" if match[2] == "of additional" else "werden frei"
+            self.space = f"{fmt_bytes(parse_size(match[1]))} {verb}"
+            return
+        match = RE_FETCHED.match(text)
+        if match:
+            files = sum(1 for i in self.items.values() if i.note != "unverändert" and i.state != "error")
+            self.finish_items()
+            self.count_download(parse_size(match[1]), files)
+
+    def on_get(self, verb, number, url, desc, size):
+        words = desc.split()
+        if self.apt == "install":
+            # "<Suite>/<Komponente> <Arch> <Paket> <Arch> <Version>" bzw. "<Paket> <Version>"
+            if words and "/" in words[0]:
+                words = words[2:3] + words[4:5]
+            name = " ".join(words)
+        else:
+            name = desc
+        host = re.sub(r"^\w+(?:\+\w+)*://([^/]+).*", r"\1", url)
+        item = self.items.setdefault(number, Item(name, source=host))
+        item.name = name or url
+        if size:
+            item.total = parse_size(size)
+        if verb == "Hit":
+            item.state, item.note = "done", "unverändert"
+        elif verb == "Err":
+            item.state, item.note = "error", "fehlgeschlagen"
+        elif verb == "Ign":
+            item.state, item.note = "done", "unverändert"
+        else:
+            item.state, item.note = "active", ""
+
+    def on_transient(self, text):
+        """Unfertige Zeile: Fortschritt, den das Programm laufend ueberschreibt, oder Text."""
+        self.partial = ""
+        if not text:
+            return
+        if self.current and self.current.key == "snap":
+            self.on_snap(text)
+            return
+        match = RE_LOCK.search(text)
+        if match:
+            holder = re.search(r"process (\d+) \(([^)]+)\)", match[1])
+            who = f" (Prozess {holder[1]}: {holder[2]})" if holder else ""
+            self.detail, self.detail_pct = f"Warten auf Paketverwaltung, gesperrt{who}", None
+            return
+        match = RE_OP.match(text)
+        if match:
+            self.detail, self.detail_pct = OP_TEXT[match[1]], int(match[2])
+            return
+        if not self.apt or not RE_PULSE.match(text):
+            self.partial = text
+            return
+        self.detail = ""
+        active = set()
+        for number, name, cur, total, pct in RE_ITEM.findall(text):
+            item = self.items.get(number)
+            if item is None:
+                item = self.items[number] = Item(name)
+            active.add(number)
+            if item.state == "active":
+                item.cur = parse_size(cur)
+                item.total = parse_size(total) if total else item.total
+                item.pct = int(pct) if pct else None
+        for number, item in self.items.items():
+            if item.state == "active" and number not in active and item.path is None:
+                item.state, item.cur = "done", item.total or item.cur
+        match = RE_WAIT.search(text)
+        self.dl_note = ""
+        if match and not active:
+            self.dl_note = ("Warten auf Antwort des Servers" if match[1].startswith("Waiting")
+                            else f"Verbindung zu{match[2]}")
+        match = RE_RATE.search(text)
+        self.rate = parse_size(match[1]) if match else 0.0
+
+    def on_snap(self, text):
+        match = RE_SNAP.match(text)
+        if not match:
+            self.detail, self.detail_pct = text, None
+            return
+        label, pct, speed = match[1], int(match[2]), match[3]
+        name = RE_SNAP_NAME.match(label)
+        self.detail, self.detail_pct = label, pct
+        if not name:
+            return
+        key = "snap:" + name[1]
+        for other, item in self.items.items():
+            if other != key and item.state == "active":
+                item.state = "done"
+                self.total_files += 1
+        item = self.items.setdefault(key, Item(f"Snap {name[1]}" + (f" (Rev. {name[2]})" if name[2] else "")))
+        item.pct = pct
+        unit = re.sub(r"([\d.]+)([kMGT]?B)/s", r"\1 \2", speed)
+        self.rate = parse_size(unit)
+
+    def on_firmware(self, match):
+        label, pct = match[1], int(match[2])
+        if label == "Idle":
+            self.detail, self.detail_pct = "", None
+            return
+        self.detail, self.detail_pct = FWUPD_TEXT.get(label, label), pct
+        if label == "Downloading":
+            item = self.items.setdefault("fwupd", Item("LVFS-Metadaten" if self.current.key == "fwmeta"
+                                                       else "Geräte-Firmware"))
+            item.pct = pct
+            item.state = "done" if pct >= 100 else "active"
+
+
+# --- Terminal ----------------------------------------------------------------
+
+class Terminal:
+    """Rohmodus, alternativer Bildschirm und Ausgabe nur der geaenderten Zeilen."""
+
+    KEYS = {b"\x1b[A": "up", b"\x1b[B": "down", b"\x1bOA": "up", b"\x1bOB": "down",
+            b"\x1b[5~": "pgup", b"\x1b[6~": "pgdn", b"\x1b[H": "home", b"\x1b[F": "end",
+            b"\x1b[1~": "home", b"\x1b[4~": "end", b"\x1bOH": "home", b"\x1bOF": "end"}
+
+    def __init__(self):
+        self.fd, self.saved, self.active = 1, None, False
+        self.last, self.size = [], None
+        self.pending = b""
+        self.console = os.environ.get("TERM", "").startswith("linux")
+
+    def enter(self):
+        self.saved = termios.tcgetattr(0)
+        try:
+            # Eigene Dateibeschreibung: ein stockendes Terminal darf den Lauf nicht anhalten
+            self.fd = os.open(os.ttyname(1), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError:
+            self.fd = 1
+        tty.setraw(0)
+        self.active = True
+        self.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")
+
+    def leave(self):
+        if not self.active:
+            return
+        self.active = False
+        try:
+            if self.fd != 1:
+                os.close(self.fd)
+            self.fd = 1
+            os.write(1, (C_RESET + "\x1b[2J\x1b[H\x1b[?7h\x1b[?25h\x1b[?1049l").encode())
+        except OSError:
+            pass
+        try:
+            termios.tcsetattr(0, termios.TCSAFLUSH, self.saved)
+        except termios.error:
+            pass
+
+    def write(self, text):
+        self.pending += text.encode("utf-8", "replace")
+        self.flush()
+
+    def flush(self):
+        while self.pending:
+            try:
+                self.pending = self.pending[os.write(self.fd, self.pending):]
+            except BlockingIOError:
+                return
+
+    def get_size(self):
+        try:
+            size = os.get_terminal_size(1)
+        except OSError:
+            return 80, 24
+        return (size.columns or 80), (size.lines or 24)
+
+    def draw(self, canvas):
+        self.flush()
+        if self.pending:
+            return              # Terminal haengt noch am letzten Bild
+        rows = canvas.rows()
+        out = []
+        if self.size != (canvas.w, canvas.h):
+            self.size, self.last = (canvas.w, canvas.h), []
+            out.append(C_RESET + "\x1b[2J")
+        for i, row in enumerate(rows):
+            if i >= len(self.last) or self.last[i] != row:
+                out.append(f"\x1b[{i + 1};1H{row}")
+        self.last = rows
+        if out:
+            self.write("".join(out) + C_RESET)
+
+    def read_keys(self):
+        data = os.read(0, 1024)
+        if not data:
+            raise OSError("Terminal geschlossen")
+        keys = []
+        while data:
+            for seq, name in self.KEYS.items():
+                if data.startswith(seq):
+                    keys.append(name)
+                    data = data[len(seq):]
+                    break
+            else:
+                match = re.match(rb"\x1b[\[O][0-?]*[ -/]*[@-~]", data)
+                if match:
+                    data = data[match.end():]
+                    continue
+                keys.append({b"\r": "enter", b"\n": "enter", b"\x1b": "esc", b"\x03": "ctrl-c",
+                             b" ": "space"}.get(data[:1], data[:1].decode("latin-1").lower()))
+                data = data[1:]
+        return keys
+
+
+# --- Assistent ---------------------------------------------------------------
+
+def descendants(root):
+    """Alle Nachkommen eines Prozesses als (pid, Name)."""
+    children = collections.defaultdict(list)
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                    head, tail = handle.read().rsplit(")", 1)
+            except (OSError, ValueError):
+                continue
+            children[int(tail.split()[1])].append((int(entry), head.split("(", 1)[1]))
+    found, queue = [], [root]
+    while queue:
+        for child in children[queue.pop()]:
+            found.append(child)
+            queue.append(child[0])
+    return found
+
+
+def read_first(path, pattern, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            match = re.search(pattern, handle.read(), re.M)
+        return match[1].strip().strip('"') if match else default
+    except OSError:
+        return default
+
+
+def system_info():
+    info = [("System", read_first("/etc/os-release", r"^PRETTY_NAME=(.*)$", "unbekannt")
+             + f" · Kernel {os.uname().release}")]
+    info.append(("Prozessor", read_first("/proc/cpuinfo", r"^model name\s*:\s*(.*)$", "unbekannt")))
+    gpus = []
+    if shutil.which("lspci"):
+        try:
+            out = subprocess.run(["lspci", "-d", "10de:"], capture_output=True, text=True, timeout=10).stdout
+            gpus = re.findall(r"(?im)^\S+ (?:VGA|3D|Display)[^:]*: (?:NVIDIA Corporation )?(.*?)(?: \(rev \w+\))?$", out)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not gpus:
+        base = "/sys/bus/pci/devices"
+        for dev in os.listdir(base) if os.path.isdir(base) else []:
+            if (read_first(f"{base}/{dev}/vendor", r"(.*)") == "0x10de"
+                    and read_first(f"{base}/{dev}/class", r"(.*)").startswith("0x03")):
+                gpus.append(f"NVIDIA-GPU {dev}")
+    counted = collections.Counter(gpus)
+    info.append(("Grafikkarte", " + ".join(f"{n}x {g}" if n > 1 else g for g, n in counted.items())
+                 or "keine NVIDIA-Grafikkarte erkannt"))
+    try:
+        disk = shutil.disk_usage("/")
+        info.append(("Speicher (/)", f"{fmt_bytes(disk.free)} frei von {fmt_bytes(disk.total)}"))
+    except OSError:
+        pass
+    return info
+
+
+class Assistant:
+    def __init__(self, options, log_path, command):
+        self.options, self.log_path, self.command = options, log_path, command
+        self.term = Terminal()
+        self.state = State(PLAN_DRY if options["dry"] else PLAN_RUN)
+        self.info = system_info()
+        self.view = "run" if options["dry"] else "start"
+        self.dialog = None          # None, "abort", "kill" oder "reboot"
+        self.show_log, self.log_offset, self.log_width = False, 0, 78
+        self.detached = self.quit = self.do_reboot = False
+        self.deadline = time.monotonic() + START_COUNTDOWN
+        self.started = self.ended = None
+        self.abort_at = self.kill_at = None
+        self.pid = self.master = self.events = None
+        self.rc = None
+        self.speed = 0.0
+        self.next_sample = 0.0
+        self.frame = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.out_buf, self.event_buf = "", b""
+        self.log_file = None
+        if self.term.console:       # Zeichensatz der Linux-Konsole ist klein
+            self.marks = {"wait": "·", "ok": "+", "warn": "!", "skip": "-", "fail": "x"}
+            self.spinner, self.arrow = "|/-\\", ">"
+        else:
+            self.marks = {"wait": "·", "ok": "✔", "warn": "▲", "skip": "–", "fail": "✖"}
+            self.spinner, self.arrow = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", "↓"
+
+    # Arbeitsprozess
+
+    def spawn(self):
+        try:
+            self.log_file = open(self.log_path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            self.log_file = None
+        argv = self.command[:1] + ["--no-ui"]
+        argv += [flag for key, flag in (("reboot", "--reboot"), ("skip_fw", "--skip-firmware"),
+                                        ("dry", "--dry-run")) if self.options[key]]
+        reader, writer = os.pipe()
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *WORKER_SIZE, 0, 0))
+        self.pid = os.fork()
+        if self.pid == 0:
+            try:
+                os.setsid()
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+                os.dup2(slave, 1)
+                os.dup2(slave, 2)
+                os.dup2(writer, EVENT_FD)
+                for sig in (signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGWINCH):
+                    signal.signal(sig, signal.SIG_DFL)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                os.execvpe("bash", ["bash"] + argv, dict(os.environ, SYSINFO_UI_FD=str(EVENT_FD)))
+            finally:
+                os._exit(127)
+        os.close(slave)
+        os.close(writer)
+        self.events = reader
+        self.started = time.monotonic()
+        self.view = "run"
+
+    def read_worker(self, fd):
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            os.close(fd)
+            if fd == self.master:
+                self.master = None
+            else:
+                self.events = None
+            return False
+        if fd == self.events:
+            self.event_buf += data
+            *lines, self.event_buf = self.event_buf.split(b"\n")
+            for line in lines:
+                self.state.on_status(line.decode("utf-8", "replace"))
+        else:
+            self.feed(self.decoder.decode(data))
+        return True
+
+    def feed(self, text):
+        self.state.last_output = time.monotonic()
+        *lines, self.out_buf = (self.out_buf + text).split("\n")
+        for line in lines:
+            segments = [s for s in clean_segments(line) if s]
+            line = segments[-1] if segments else ""
+            if RE_PULSE.match(line):
+                continue            # bei einem Abbruch stehen gebliebene Fortschrittszeile
+            if self.log_file:
+                self.log_file.write(line + "\n")
+            before = self.state.log_seq
+            self.state.on_line(line)
+            if self.log_offset and self.state.log_seq > before:
+                self.log_offset += len(self.wrap_log(line))
+        if lines and self.log_file:
+            self.log_file.flush()
+        if self.out_buf:
+            self.out_buf = self.out_buf[self.out_buf.rfind("\r", 0, len(self.out_buf) - 1) + 1:]
+            self.state.on_transient(clean(self.out_buf).strip())
+
+    def reap(self):
+        if self.pid is None or self.rc is not None:
+            return
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        if pid == 0:
+            return
+        self.rc = os.waitstatus_to_exitcode(status)
+        if self.rc < 0:
+            self.rc = 128 - self.rc
+        # Nur Vorhandenes lesen: Dienste aus Paketskripten koennen die Kanaele offen halten
+        for name in ("events", "master"):
+            while getattr(self, name) is not None and select.select([getattr(self, name)], [], [], 0)[0]:
+                if not self.read_worker(getattr(self, name)):
+                    break
+        if self.out_buf.strip():
+            self.feed("\n")
+        self.ended = time.monotonic()
+        self.finish()
+
+    def finish(self):
+        state = self.state
+        if self.rc == 0:
+            state.close_task()
+        else:
+            state.close_task("fail" if self.abort_at is None else "skip")
+        self.view, self.show_log, self.dialog, self.log_offset = "end", False, None, 0
+        if self.rc == 0 and self.options["reboot"] and not self.options["dry"]:
+            self.deadline = time.monotonic() + REBOOT_COUNTDOWN
+        else:
+            self.deadline = None
+        if self.detached:
+            self.do_reboot = self.deadline is not None
+            self.quit = True
+
+    # Abbruch
+
+    def request_abort(self):
+        """Skript nach dem laufenden Befehl beenden; nur Downloads sofort unterbrechen.
+
+        bash fuehrt den TERM-Trap erst aus, wenn der laufende Befehl fertig ist. apt darf
+        waehrend der Paketinstallation nicht unterbrochen werden (halb konfigurierte Pakete).
+        """
+        if self.pid is None or self.rc is not None:
+            return
+        self.abort_at = time.monotonic()
+        procs = descendants(self.pid)
+        os.kill(self.pid, signal.SIGTERM)
+        if any(name.startswith("dpkg") for _, name in procs) or self.state.phase == "install":
+            return
+        stoppable = {"curl", "snap"}
+        if self.state.apt:
+            stoppable.add("apt-get")
+        if self.state.current and self.state.current.key in ("fwmeta", "fwscan"):
+            stoppable.add("fwupdmgr")
+        for pid, name in procs:
+            if name in stoppable:
+                self.kill(pid, signal.SIGINT)
+
+    @staticmethod
+    def kill(pid, sig):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def force_abort(self, sig=signal.SIGTERM):
+        for pid, _ in descendants(self.pid):
+            self.kill(pid, sig)
+        if sig == signal.SIGKILL:
+            self.kill(self.pid, sig)
+        self.kill_at = time.monotonic() + 5
+
+    # Tastatur
+
+    def on_key(self, key):
+        if self.dialog:
+            if key == "j":
+                dialog, self.dialog = self.dialog, None
+                if dialog == "abort":
+                    self.request_abort()
+                elif dialog == "kill":
+                    self.force_abort()
+                else:
+                    self.do_reboot = self.quit = True
+            elif key in ("n", "esc", "ctrl-c", "enter"):
+                self.dialog = None
+            return
+        if self.view == "start":
+            self.on_start_key(key)
+            return
+        if self.view == "end":
+            self.deadline = None if key != "enter" else self.deadline
+        if self.show_log:
+            page = max(1, self.term.get_size()[1] - 4)
+            moves = {"up": 1, "down": -1, "pgup": page, "pgdn": -page, "home": 10 ** 9, "end": -10 ** 9}
+            if key in moves:
+                self.log_offset = max(0, self.log_offset + moves[key])
+                return
+            if key in ("l", "q", "esc", "enter"):
+                self.show_log, self.log_offset = False, 0
+                return
+        elif key == "l":
+            self.show_log = True
+            return
+        if self.view == "run":
+            if key in ("q", "ctrl-c"):
+                self.dialog = "abort" if self.abort_at is None else "kill"
+        elif key in ("enter", "q", "ctrl-c"):
+            if self.deadline is not None:
+                self.do_reboot = key == "enter"
+            self.quit = True
+        elif key == "n" and self.can_reboot():
+            self.dialog = "reboot"
+
+    def on_start_key(self, key):
+        if key == "enter":
+            self.spawn()
+        elif key in ("q", "esc", "ctrl-c"):
+            self.quit = True
+        else:
+            self.deadline = None
+            if key == "f":
+                self.options["skip_fw"] = not self.options["skip_fw"]
+            elif key == "n":
+                self.options["reboot"] = not self.options["reboot"]
+
+    def can_reboot(self):
+        return self.rc == 0 and not self.options["dry"]
+
+    # Darstellung
+
+    def bar(self, width, frac, style=S_GOOD):
+        inner = max(4, width - 2)
+        if frac is None:            # Dauer unbekannt: wandernder Block
+            size = max(3, inner // 5)
+            pos = self.frame % (2 * (inner - size) or 1)
+            pos = min(pos, 2 * (inner - size) - pos)
+            return [("[", S_DIM), ("░" * pos, S_DIM), ("█" * size, style),
+                    ("░" * (inner - size - pos), S_DIM), ("]", S_DIM)]
+        filled = int(inner * min(1.0, max(0.0, frac)) + 1e-6)
+        return [("[", S_DIM), ("█" * filled, style), ("░" * (inner - filled), S_DIM), ("]", S_DIM)]
+
+    def mark(self, state):
+        style = {"ok": S_GOOD, "warn": S_WARN, "fail": S_BAD, "run": S_TITLE}.get(state, S_DIM)
+        if state == "run":
+            return self.spinner[self.frame // (2 if self.term.console else 1) % len(self.spinner)], style
+        return self.marks[state], style
+
+    def render(self):
+        width, height = self.term.get_size()
+        canvas = Canvas(width, height)
+        if width < MIN_SIZE[0] or height < MIN_SIZE[1]:
+            canvas.put(0, 0, f"sysinfo {self.state.overall() * 100:.0f} %", S_TITLE)
+            canvas.put(0, 1, f"Fenster zu klein (min. {MIN_SIZE[0]}x{MIN_SIZE[1]})", S_WARN)
+            if self.state.current:
+                canvas.put(0, 2, self.state.current.label)
+            return canvas
+        canvas.frame(0, 0, width, height)
+        canvas.put(2, 0, " sysinfo · Installationsassistent ", S_TITLE)
+        if self.started:
+            canvas.right(width - 2, 0, f" Laufzeit {fmt_time((self.ended or time.monotonic()) - self.started)} ", S_LABEL)
+        elif self.deadline is not None:
+            left = max(0, int(self.deadline - time.monotonic()) + 1)
+            canvas.right(width - 2, 0, f" Start in {left} s ", S_WARN)
+        if self.show_log:
+            self.draw_log(canvas)
+        else:
+            {"start": self.draw_start, "run": self.draw_run, "end": self.draw_end}[self.view](canvas)
+        if self.dialog:
+            self.draw_dialog(canvas)
+        return canvas
+
+    def footer(self, canvas, *keys):
+        x = 2
+        for key, text in keys:
+            if x + text_width(key) + text_width(text) + 5 > canvas.w:
+                break
+            x = canvas.put(x, canvas.h - 1, f" {key} ", S_KEY)
+            x = canvas.put(x, canvas.h - 1, f"{text} ", "")
+            x += 1
+
+    def draw_start(self, c):
+        p = Panel(c, 3, 2, c.w - 6, c.h - 3)
+        roomy = c.h >= 26
+        for label, value in self.info:
+            p.line((label.ljust(14), S_LABEL), value)
+        p.line()
+        p.line(("Der Assistent führt diese Schritte aus:", S_LABEL))
+        for i, (title, text) in enumerate((
+                ("Systemaktualisierung", "Pakete, Snaps, Aufräumen"),
+                ("Treiberinstallation", "passender NVIDIA-Treiber, CUDA-Toolkit"),
+                ("Firmwareaktualisierung", "Geräte und UEFI über LVFS"),
+                ("Infokasten", "Live-Anzeige auf tty1, Kernel-Check"))):
+            off = i == 2 and self.options["skip_fw"]
+            p.line((f" {i + 1}  ", S_TITLE), (title.ljust(24), S_DIM if off else ""),
+                   ("übersprungen" if off else text, S_DIM))
+        p.line()
+        p.line(("Optionen", S_LABEL))
+        for key, on, text in (("F", not self.options["skip_fw"], "Geräte-Firmware aktualisieren"),
+                              ("N", self.options["reboot"], "Nach Abschluss automatisch neu starten")):
+            p.line((f" {key} ", S_KEY), (" [x] " if on else " [ ] ", S_GOOD if on else S_DIM), text)
+        if roomy:
+            p.line()
+            p.wrapped("Die Installation kann je nach Downloadmenge länger dauern. Bricht die Verbindung ab, "
+                      "läuft sie im Hintergrund weiter. Alle Ausgaben stehen in " + self.log_path + ".", S_DIM)
+        p.line()
+        if self.deadline is None:
+            p.line(("Bereit.", S_GOOD), " Enter startet die Installation.")
+        else:
+            p.line(("Bereit.", S_GOOD), " Der Start erfolgt automatisch; eine beliebige Taste hält den Countdown an.")
+        self.footer(c, ("Enter", "Starten"), ("F", "Firmware"), ("N", "Neustart"), ("Q", "Beenden"))
+
+    def draw_run(self, c):
+        state = self.state
+        width = c.w - 4
+        c.put(2, 1, " · ".join([self.info[0][1], self.info[2][1]]), S_DIM, width)
+        overall = state.overall()
+        step = state.current.step if state.current else 0
+        label = f" {overall * 100:3.0f} %"
+        where = f"  Schritt {step + 1} von {len(state.steps)}" if len(state.steps) > 1 else ""
+        bar_w = width - 8 - len(label) - len(where)
+        x = c.put(2, 2, "Gesamt  ", S_LABEL)
+        x = c.segs(x, 2, self.bar(bar_w, overall), bar_w)
+        c.segs(x, 2, [(label, S_LABEL), (where, "")], c.w - 2 - x)
+
+        top, body = 3, c.h - 4
+        if c.w >= 76:
+            left = min(38, max(31, c.w * 3 // 10))
+            c.rule(0, top, c.w, title="Ablauf")
+            c.put(left, top, "┬", S_BORDER)
+            for row in range(top + 1, c.h - 1):
+                c.put(left, row, "│", S_BORDER)
+            c.put(left, c.h - 1, "┴", S_BORDER)
+            self.draw_steps(Panel(c, 2, top + 1, left - 3, body - 1))
+            x0, w0, ends = left, c.w - left, "├┤"
+            c.put(left + 2, top, " Aktueller Vorgang ", S_TITLE)
+        else:
+            x0, w0, ends = 0, c.w, "├┤"
+            c.rule(0, top, c.w, title="Aktueller Vorgang")
+        # Hoehe rechts verteilen: Vorgang 4, Protokoll mindestens 3, Rest Downloads
+        room = c.h - 1 - (top + 1)
+        inner_x, inner_w = x0 + 2, w0 - 4
+        self.draw_activity(Panel(c, inner_x, top + 1, inner_w, min(4, room)))
+        y = top + 5
+        rest = c.h - 1 - y
+        downloads = min(max(3, rest * 55 // 100), rest)
+        if rest >= 3:
+            c.rule(x0, y, w0, ends, "Downloads")
+            self.draw_downloads(Panel(c, inner_x, y + 1, inner_w, downloads - 1))
+            y += downloads
+        if c.h - 1 - y >= 2:
+            c.rule(x0, y, w0, ends, "Protokoll")
+            count = c.h - 2 - y
+            p = Panel(c, inner_x, y + 1, inner_w, count)
+            entries = [entry for entry in list(state.log)[-3 * count:] if entry[0]]
+            if state.partial:
+                # Bei langen Zeilen ist das Ende das Neue
+                entries.append((state.partial if text_width(state.partial) <= p.w
+                                else "…" + state.partial[-(p.w - 1):], ""))
+            for text, style in entries[-count:]:
+                # Die Adresse wuerde den Paketnamen verdraengen; vollstaendig unter "L"
+                p.line((RE_URL.sub(r"\1", text), style or S_DIM))
+        self.footer(c, ("L", "Protokoll"), ("Strg+C", "Abbrechen"))
+        if self.abort_at:
+            c.right(c.w - 2, c.h - 1, " Abbruch angefordert ", S_WARN)
+
+    def draw_steps(self, p):
+        state = self.state
+        full = len(state.steps) + len(state.tasks) + len(state.steps) - 1
+        spaced = p.left >= full
+        expand_all = p.left >= full - len(state.steps) + 1
+        current = state.current.step if state.current else None
+        for i, title in enumerate(state.steps):
+            tasks = [t for t in state.tasks if t.step == i]
+            states = {t.state for t in tasks}
+            if "run" in states:
+                mark = "run"
+            elif "wait" in states:
+                mark = "wait" if states <= {"wait", "skip"} else "run"
+            else:
+                mark = next((s for s in ("fail", "warn", "ok", "skip") if s in states), "ok")
+            if spaced and i:
+                p.line()
+            p.line(self.mark(mark), (f" {i + 1} {title}", S_LABEL if mark != "wait" else ""))
+            if not expand_all and i != current:
+                continue
+            for task in tasks:
+                right = None
+                if task.state == "skip" and task.started is None:
+                    right = ("entfällt", S_DIM)
+                elif task.started is not None:
+                    right = (fmt_time(task.elapsed()), S_DIM)
+                style = S_LABEL if task.state == "run" else S_DIM if task.state in ("wait", "skip") else ""
+                p.line("  ", self.mark(task.state), (" " + task.label, style), right=right)
+
+    def draw_activity(self, p):
+        state, task = self.state, self.state.current
+        if task is None:
+            p.line((state.message or "Vorbereitung …", ""))
+            p.line(*self.bar(p.w - 6, None, S_TITLE))
+            return
+        p.line((task.label, S_LABEL), right=(fmt_time(task.elapsed()), ""))
+        frac, detail, extra = None, state.message, []
+        if state.detail:
+            detail = state.detail
+            frac = None if state.detail_pct is None else state.detail_pct / 100
+        elif state.phase == "install":
+            detail, frac = state.pm_text, state.pm_pct / 100
+        elif state.phase == "download":
+            frac = state.dl_pct / 100
+            detail = "Paketlisten werden geladen" if state.apt == "update" else "Pakete werden heruntergeladen"
+        if state.pkgs and state.phase == "install":
+            extra.append(f"{min(len(state.pkgs_done), state.pkgs)} von {state.pkgs} Paketen fertig")
+        elif state.pkgs:
+            extra.append(f"{state.pkgs} {'Paket' if state.pkgs == 1 else 'Pakete'}")
+        if state.space:
+            extra.append(state.space)
+        quiet = time.monotonic() - state.last_output
+        if self.abort_at:
+            detail = ("Abbruch: laufende Paketinstallation wird noch abgeschlossen" if state.phase == "install"
+                      else "Abbruch: laufender Befehl wird beendet")
+        if quiet > 20:
+            extra.append(f"letzte Ausgabe vor {fmt_time(quiet)}")
+        p.line((detail, S_WARN if self.abort_at or "gesperrt" in detail else ""))
+        p.line(*self.bar(p.w - 6, frac, S_GOOD if frac is not None else S_TITLE),
+               (f" {frac * 100:3.0f} %" if frac is not None else "", S_LABEL))
+        p.line((" · ".join(extra), S_DIM))
+
+    def draw_downloads(self, p):
+        state = self.state
+        items = [i for i in state.items.values()]
+        active = [i for i in items if i.state == "active"]
+        done = [i for i in items if i.state != "active"]
+        busy = active or state.phase == "download"
+        loaded, need = state.loaded(), state.dl_need
+        if busy:
+            frac = None
+            if state.phase == "download":
+                frac = state.dl_pct / 100
+            elif len(active) == 1 and (active[0].pct is not None or active[0].total):
+                item = active[0]
+                frac = item.pct / 100 if item.pct is not None else min(1.0, item.cur / item.total)
+            p.line(*self.bar(p.w - 6, frac), (f" {frac * 100:3.0f} %" if frac is not None else "", S_LABEL))
+            facts = []
+            if state.apt == "install" and need:
+                facts.append(f"{fmt_bytes(min(loaded, need))} von {fmt_bytes(need)}")
+            elif loaded:
+                facts.append(f"{fmt_bytes(loaded)} geladen")
+            if self.speed:
+                facts.append(f"{fmt_bytes(self.speed)}/s")
+                if need > loaded:
+                    facts.append(f"noch {fmt_time((need - loaded) / self.speed)}")
+            if state.dl_files and state.phase == "download":
+                facts.append(f"Datei {state.dl_file} von {state.dl_files}")
+            if active and active[0].source:
+                facts.append(active[0].source)
+            p.line((" · ".join(facts) or state.dl_note or "Verbindung wird aufgebaut", ""))
+        else:
+            text = "Kein Download aktiv"
+            if state.total_bytes or state.total_files:
+                text += f" · bisher {fmt_bytes(state.total_bytes)} in {state.total_files} Dateien"
+            p.line((text, S_DIM))
+        if busy and p.left >= 6 and not self.term.console and any(state.rates):
+            values = list(state.rates)[-(p.w - 16):]
+            peak = max(values) or 1.0
+            p.line(("".join(" " if v <= 0 else "▁▂▃▄▅▆▇█"[min(7, int(v / peak * 7.99))] for v in values), S_BORDER),
+                   right=(f"max {fmt_bytes(peak)}/s", S_DIM))
+        for item in active + done[::-1]:
+            if not p.left:
+                break
+            self.draw_item(p, item)
+
+    def draw_item(self, p, item):
+        if item.state != "active":
+            note = item.note or (fmt_bytes(item.total or item.cur) if item.total or item.cur else "geladen")
+            style = S_BAD if item.state == "error" else S_DIM
+            mark = self.mark("fail") if item.state == "error" else self.mark("ok")
+            p.line(mark, (" " + item.name, style), right=(note, style))
+            return
+        pct = item.pct
+        if pct is None and item.total:
+            pct = min(100, int(item.cur * 100 / item.total))
+        if item.total:
+            sizes = f"{fmt_bytes(item.cur)}/{fmt_bytes(item.total)}"
+        else:
+            sizes = fmt_bytes(item.cur) if item.cur else ""
+        tail = (f"{sizes:>17} " if p.w >= 56 or pct is None else "") + (f"{pct:3d} %" if pct is not None else "  –  ")
+        bar_w = 12 if p.w >= 44 else 0
+        name_w = p.w - 2 - text_width(tail) - (bar_w + 1 if bar_w else 0) - 1
+        name = clip(item.name, name_w)
+        segments = [(self.arrow + " ", S_TITLE), (name + " " * (name_w - text_width(name) + 1), "")]
+        if bar_w:
+            segments += self.bar(bar_w, None if pct is None else pct / 100) + [(" ", "")]
+        p.line(*segments, (tail, ""))
+
+    def wrap_log(self, text):
+        return textwrap.wrap(text, self.log_width, subsequent_indent="  ",
+                             replace_whitespace=False, drop_whitespace=False) or [""]
+
+    def draw_log(self, c):
+        height, self.log_width = c.h - 3, max(20, c.w - 4)
+        c.put(2, 1, self.log_path, S_DIM, c.w - 4)
+        rows, wanted = [], self.log_offset + height
+        for text, style in reversed(self.state.log):
+            rows += [(part, style) for part in reversed(self.wrap_log(text))]
+            if len(rows) >= wanted:
+                break
+        self.log_offset = max(0, min(self.log_offset, len(rows) - height))
+        shown = rows[self.log_offset:self.log_offset + height][::-1]
+        for i, (text, style) in enumerate(shown):
+            c.put(2, 2 + i, text, style, c.w - 4)
+        self.footer(c, ("↑↓ Bild↑↓", "Blättern"), ("Ende", "Neueste"), ("L", "Zurück"))
+        if self.log_offset:
+            c.right(c.w - 2, c.h - 1, f" {self.log_offset} Zeilen zurück ", S_WARN)
+
+    def headline(self):
+        state = self.state
+        if self.rc == 0:
+            what = "Probelauf abgeschlossen" if self.options["dry"] else "Installation abgeschlossen"
+            if state.warnings:
+                count = len(state.warnings)
+                return "warn", f"{what} – {count} {'Hinweis' if count == 1 else 'Hinweise'}"
+            return "ok", what
+        if self.abort_at:
+            return "warn", "Auf Wunsch abgebrochen"
+        failed = next((f" bei: {t.label}" for t in state.tasks if t.state == "fail"), "")
+        return "fail", f"{'Probelauf' if self.options['dry'] else 'Installation'} fehlgeschlagen{failed}"
+
+    def result_facts(self):
+        facts = list(self.state.summary)
+        if self.state.total_bytes:
+            facts.append(("Downloads", f"{fmt_bytes(self.state.total_bytes)} in {self.state.total_files} Dateien"))
+        facts.append(("Logdatei", self.log_path))
+        return facts
+
+    def draw_end(self, c):
+        state = self.state
+        p = Panel(c, 3, 2, c.w - 6, c.h - 3)
+        mark, title = self.headline()
+        style = {"ok": S_GOOD, "warn": S_WARN, "fail": S_BAD}[mark]
+        p.line(self.mark(mark), (" " + title, "1;" + style))
+        if state.reboot and self.rc == 0:
+            p.line("  Ein Neustart ist erforderlich.")
+        p.line()
+        if self.rc != 0 and not self.abort_at and state.failure:
+            line, code, command = state.failure
+            p.wrapped(f"{command} (Zeile {line}, Exit-Code {code})", S_BAD, 10, "Befehl")
+            p.line()
+        for i, name in enumerate(state.steps):
+            tasks = [t for t in state.tasks if t.step == i]
+            states = [t.state for t in tasks]
+            mark = next((s for s in ("fail", "warn", "wait", "ok", "skip") if s in states), "ok")
+            p.line(self.mark(mark), f" {i + 1} {name.ljust(26)}", (fmt_time(sum(t.elapsed() for t in tasks)), S_DIM))
+        p.line()
+        for label, value in self.result_facts():
+            p.wrapped(value, "", 18, label)
+        if self.rc != 0 and not self.abort_at:
+            p.line()
+            p.line(("Letzte Ausgaben", S_LABEL))
+            for text, line_style in list(state.log)[-max(0, p.left - 1):]:
+                p.line((text, line_style or S_DIM))
+        elif state.warnings:
+            p.line()
+            p.line(("Hinweise", S_LABEL))
+            for text in dict.fromkeys(state.warnings):
+                p.wrapped(text, S_WARN, 2, "-")
+        if self.deadline is not None:
+            left = max(0, int(self.deadline - time.monotonic()) + 1)
+            c.right(c.w - 2, c.h - 1, f" Neustart in {left} s ", S_WARN)
+            self.footer(c, ("Enter", "Jetzt neu starten"), ("Esc", "Anhalten"), ("L", "Protokoll"))
+        elif self.can_reboot():
+            self.footer(c, ("Enter", "Beenden"), ("N", "Neu starten"), ("L", "Protokoll"))
+        else:
+            self.footer(c, ("Enter", "Beenden"), ("L", "Protokoll"))
+
+    def draw_dialog(self, c):
+        title, text, yes, no = {
+            "abort": ("Installation abbrechen?",
+                      "Laufende Downloads werden sofort angehalten. Eine laufende Paketinstallation wird erst "
+                      "abgeschlossen, damit keine halb installierten Pakete zurückbleiben. Das Skript kann danach "
+                      "jederzeit erneut gestartet werden.", "Abbrechen", "Weiter installieren"),
+            "kill": ("Sofort beenden?",
+                     "Der Abbruch wartet noch auf den laufenden Befehl. Sofortiges Beenden kann unvollständig "
+                     "konfigurierte Pakete hinterlassen (Reparatur: sudo dpkg --configure -a).",
+                     "Sofort beenden", "Weiter warten"),
+            "reboot": ("System jetzt neu starten?", "Alle Sitzungen auf diesem System werden beendet.",
+                       "Neu starten", "Zurück"),
+        }[self.dialog]
+        width = min(62, c.w - 4)
+        lines = textwrap.wrap(text, width - 6)
+        height = min(len(lines) + 6, c.h)
+        x, y = (c.w - width) // 2, (c.h - height) // 2
+        c.fill(x, y, width, height)
+        c.frame(x, y, width, height)
+        c.put(x + 2, y, f" {title} ", S_WARN)
+        p = Panel(c, x + 3, y + 2, width - 6, height - 3)
+        for line in lines:
+            p.line(line)
+        p.line()
+        p.line(("J ", S_KEY), yes + "    ", ("N ", S_KEY), no)
+
+    # Ablauf
+
+    def tick(self):
+        now = time.monotonic()
+        fds = [fd for fd in (self.master, self.events) if fd is not None]
+        ready = select.select(fds + ([] if self.detached else [0]), [], [], FRAME_TIME)[0]
+        # Statuskanal zuerst: er ordnet die Ausgabe einer Aufgabe zu
+        for fd in (self.events, self.master):
+            if fd is not None and fd in ready:
+                self.read_worker(fd)
+        if 0 in ready:
+            try:
+                for key in self.term.read_keys():
+                    self.on_key(key)
+            except OSError:
+                self.detach()
+        self.reap()
+        if now >= self.next_sample and self.view == "run":
+            self.next_sample = now + 1
+            self.speed = self.state.sample_rate(now)
+        if self.deadline is not None and now >= self.deadline:
+            if self.view == "start":
+                self.deadline = None
+                self.spawn()
+            elif self.view == "end":
+                self.do_reboot = self.quit = True
+        if self.kill_at and now >= self.kill_at and self.rc is None:
+            self.force_abort(signal.SIGKILL)
+        if not self.detached and not self.quit and now - self.drawn >= FRAME_TIME:
+            self.drawn = now
+            self.frame += 1
+            try:
+                self.term.draw(self.render())
+            except OSError:
+                self.detach()
+
+    drawn = 0.0
+
+    def detach(self):
+        """Terminal ist weg (z. B. SSH getrennt): ohne Darstellung weiterlaufen."""
+        self.detached = True
+        if self.view != "run":
+            self.quit = True
+
+    def run(self):
+        signal.signal(signal.SIGHUP, lambda *_: self.detach())
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: self.request_abort() if self.view == "run" else setattr(self, "quit", True))
+        self.term.enter()
+        if self.view == "run":
+            self.deadline = None
+            self.spawn()
+        while not self.quit:
+            self.tick()
+        self.term.leave()
+        return self.report()
+
+    def report(self):
+        """Kurzfassung im normalen Terminal, damit das Ergebnis sichtbar bleibt."""
+        if self.pid is None:
+            self.say("Abgebrochen - es wurden keine Aenderungen vorgenommen.")
+            return 130
+        state = self.state
+        rule = "=" * 72
+        self.say(rule, f"  sysinfo: {self.headline()[1]} (Dauer {fmt_time(self.ended - self.started)})", rule)
+        names = {"ok": "[ OK ]", "warn": "[WARN]", "fail": "[FEHLER]", "skip": "[ -- ]", "wait": "[ -- ]"}
+        for task in state.tasks:
+            if task.started is not None:
+                self.say(f"  {names[task.state]:<9}{task.label:<22}{fmt_time(task.elapsed())}")
+        self.say("")
+        if self.rc != 0 and not self.abort_at and state.failure:
+            line, code, command = state.failure
+            self.say(f"  Fehler in Zeile {line} (Exit-Code {code}): {command}", "")
+        for label, value in self.result_facts():
+            self.say(f"  {label + ':':<18}{value}")
+        if state.warnings:
+            self.say("", "  Hinweise:")
+            for text in dict.fromkeys(state.warnings):
+                self.say(f"  - {text}")
+        if self.do_reboot:
+            self.say("", "System wird neu gestartet ...")
+            os.sync()
+            return subprocess.call(["systemctl", "reboot"])
+        if state.reboot:
+            self.say("", "  Neustart erforderlich: sudo reboot")
+        return self.rc
+
+    def say(self, *lines):
+        if not self.detached:
+            try:
+                print(*lines, sep="\n", flush=True)
+            except OSError:
+                self.detached = True
+
+    def fallback(self):
+        """Fehler im Assistenten: Installation ohne Oberflaeche fortsetzen."""
+        problem = traceback.format_exc()
+        self.term.leave()
+        self.say("[WARN] Fehler im Assistenten - weiter mit einfacher Textausgabe.")
+        if self.log_file:
+            self.log_file.write(problem)
+            self.log_file.flush()
+        if self.pid is None:
+            self.say(problem)
+            os.execvp("bash", ["bash"] + self.command[:1] + ["--no-ui"] + self.command[1:])
+        while True:
+            fds = [fd for fd in (self.master, self.events) if fd is not None]
+            ready = select.select(fds, [], [], 0.5 if self.rc is None else 0)[0]
+            if self.rc is not None and not ready:
+                break           # beendet und alles Vorhandene ausgegeben
+            for fd in ready:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    os.close(fd)
+                    self.master = None if fd == self.master else self.master
+                    self.events = None if fd == self.events else self.events
+                elif fd == self.master:
+                    *lines, self.out_buf = (self.out_buf + self.decoder.decode(data)).split("\n")
+                    for line in lines:
+                        line = ([s for s in clean_segments(line) if s] or [""])[-1]
+                        self.say(line)
+                        if self.log_file:
+                            self.log_file.write(line + "\n")
+                            self.log_file.flush()
+            if self.rc is None:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    self.rc = abs(os.waitstatus_to_exitcode(status))
+        if self.rc == 0 and self.options["reboot"] and not self.options["dry"]:
+            os.sync()
+            return subprocess.call(["systemctl", "reboot"])
+        return self.rc
+
+
+def clean_segments(line):
+    """Zeile an Wagenruecklaeufen teilen; sichtbar bleibt der letzte nicht leere Teil."""
+    return [clean(part).rstrip() for part in line.split("\r")]
+
+
+def main():
+    argv = sys.argv[1:]
+    split = argv.index("--")
+    flags, command = argv[:split], argv[split + 1:]
+    if "--unlink" in flags:     # von sysinfo.sh temporaer abgelegt: nur Datei und leeres Verzeichnis
+        os.unlink(__file__)
+        os.rmdir(os.path.dirname(os.path.abspath(__file__)))
+    options = {"reboot": "--reboot" in flags, "skip_fw": "--skip-firmware" in flags, "dry": "--dry-run" in flags}
+    app = Assistant(options, flags[flags.index("--log") + 1], command)
+    try:
+        return app.run()
+    except Exception:       # die Installation darf nicht an der Darstellung scheitern
+        return app.fallback()
+    finally:
+        app.term.leave()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ASSISTANT_EOF
+}
+
+if ui_usable && UI_DIR="$(mktemp -d)"; then
+  write_ui_script "${UI_DIR}/sysinfo-assistent.py"
+  UI_FLAGS=(--unlink --log "$LOG_FILE")
+  if (( OPT_REBOOT == 1 )); then UI_FLAGS+=(--reboot); fi
+  if (( OPT_SKIP_FIRMWARE == 1 )); then UI_FLAGS+=(--skip-firmware); fi
+  if (( OPT_DRY_RUN == 1 )); then UI_FLAGS+=(--dry-run); fi
+  exec python3 -I "${UI_DIR}/sysinfo-assistent.py" "${UI_FLAGS[@]}" -- "$SCRIPT_PATH" "$@"
+fi
+
+# Logging: Konsole + Logdatei (mit Assistent schreibt dieser das Protokoll)
+if [[ -z "$UI_FD" ]]; then
+  exec > >(tee -a "$LOG_FILE") 2>&1
+fi
 
 # Farben (nur bei Terminalausgabe)
-if [[ -t 1 ]]; then
+if [[ -t 1 && -z "$UI_FD" ]]; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_CYAN=$'\033[96m'
   C_GREEN=$'\033[92m'; C_YELLOW=$'\033[93m'; C_RED=$'\033[91m'
 else
@@ -109,26 +1713,74 @@ fi
 
 STEP=0
 step()  { STEP=$((STEP + 1)); printf '\n%s[%d/4] %s%s\n%s\n' "$C_BOLD$C_CYAN" "$STEP" "$*" "$C_RESET" "────────────────────────────────────────────────────────────"; }
-info()  { printf '%s[INFO]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; }
-ok()    { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
-warn()  { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+info()  { printf '%s[INFO]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; ui_event info "$*"; }
+ok()    { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; ui_event info "$*"; }
+warn()  { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; ui_event warn "$*"; }
 die()   { printf '%s[FEHLER]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 on_error() {
-  local rc=$?
+  local rc=$? cmd="$BASH_COMMAND"
+  # In run_apt steht nur "$@" - dafuer den tatsaechlichen Aufruf nennen
+  if [[ "$cmd" == *apt-get*'"$@"'* ]]; then cmd="$APT_COMMAND"; fi
+  ui_event fail "${BASH_LINENO[0]:-?}" "$rc" "$cmd"
   printf '\n%s[FEHLER]%s Abbruch in Zeile %s (Exit-Code %s). Siehe %s\n' \
     "$C_RED" "$C_RESET" "${BASH_LINENO[0]:-?}" "$rc" "$LOG_FILE" >&2
   exit "$rc"
 }
 trap on_error ERR
 
+on_abort() {
+  # Abbruch im Assistenten; bash ruft den Trap erst nach dem laufenden Befehl auf
+  trap '' INT TERM
+  trap - ERR
+  printf '\n[ABBRUCH] Installation auf Wunsch abgebrochen.\n'
+  exit 130
+}
+if [[ -n "$UI_FD" ]]; then trap on_abort INT TERM; fi
+
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 export APT_LISTCHANGES_FRONTEND=none
 APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=600)
 
-apt_update()  { apt-get -o DPkg::Lock::Timeout=600 update; }
-apt_install() { apt-get "${APT_OPTS[@]}" install "$@"; }
-apt_upgrade() { apt-get "${APT_OPTS[@]}" full-upgrade; }
+APT_COMMAND=""
+run_apt() {
+  # $1 = Art fuer den Assistenten (update/install), Rest = Argumente fuer apt-get.
+  # LANGUAGE=C stellt nur die Meldungen auf Englisch um, damit der Assistent sie auswerten
+  # kann; die uebrige Spracheinstellung (Zeichensatz, Sortierung) bleibt fuer Paketskripte.
+  local kind="$1"; shift
+  APT_COMMAND="apt-get $*"
+  if [[ -n "$UI_FD" ]]; then
+    ui_event apt "$kind"
+    LANGUAGE=C apt-get -o "APT::Status-Fd=${UI_FD}" "$@"
+  else
+    apt-get "$@"
+  fi
+}
+apt_update()     { run_apt update -o DPkg::Lock::Timeout=600 update; }
+apt_install()    { run_apt install "${APT_OPTS[@]}" install "$@"; }
+apt_upgrade()    { run_apt install "${APT_OPTS[@]}" full-upgrade; }
+apt_remove()     { run_apt install "${APT_OPTS[@]}" remove "$@"; }
+apt_autoremove() { run_apt install "${APT_OPTS[@]}" autoremove; }
+
+run_fwupdmgr() {
+  # $1 = Zeitlimit, Rest = Argumente. Im Assistenten ueber eine Pipe: an einem Terminal
+  # stellt fwupdmgr Rueckfragen, ohne Terminal meldet es den Fortschritt zeilenweise.
+  local limit="$1"; shift
+  if [[ -n "$UI_FD" ]]; then
+    LANGUAGE=C timeout "$limit" fwupdmgr "$@" 2>&1 | cat
+  else
+    timeout "$limit" fwupdmgr "$@"
+  fi
+}
+
+fetch_file() {
+  # $1 = Bezeichnung, $2 = URL, $3 = Zieldatei (in einem privaten Verzeichnis)
+  local rc=0 host="${2#*://}"
+  ui_event fetch "$1" "$3" "${3}.header" "${host%%/*}"
+  curl -fsSL --max-time 60 -D "${3}.header" -o "$3" "$2" || rc=$?
+  ui_event fetched "$1" "$rc" "$(stat -c %s "$3" 2>/dev/null || echo 0)"
+  return "$rc"
+}
 
 best_effort() {
   local desc="$1"; shift
@@ -299,7 +1951,7 @@ list_nvidia_repo_cuda_toolkits() {
   # (hoechste Version zuletzt). Aendert nichts am System (reiner HTTP-Abruf).
   # Warnungen gehen nach stderr, damit ein fehlgeschlagener Abruf nicht wie ein
   # leeres Repository aussieht.
-  local suite url list
+  local suite url list="" tmpdir failed=0
   suite="$(nvidia_cuda_suite)"
   [[ -n "$suite" ]] || return 0
   if ! command -v curl >/dev/null 2>&1; then
@@ -307,11 +1959,17 @@ list_nvidia_repo_cuda_toolkits() {
     return 0
   fi
   url="${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/Packages.gz"
-  if ! list="$(curl -fsSL --max-time 60 "$url" 2>/dev/null | gzip -dc 2>/dev/null | \
+  tmpdir="$(mktemp -d)" || return 0
+  fetch_file "NVIDIA-CUDA-Paketliste" "$url" "${tmpdir}/Packages.gz" 2>/dev/null || failed=1
+  if (( failed == 0 )); then
+    list="$(gzip -dc "${tmpdir}/Packages.gz" 2>/dev/null | \
     awk '/^Package: cuda-toolkit-[0-9]+-[0-9]+$/ {
            pkg=$2; sub(/^cuda-toolkit-/, "", pkg); gsub(/-/, ".", pkg);
            print pkg, $2
-         }' | sort -u -k1,1V)"; then
+         }' | sort -u -k1,1V)" || failed=1
+  fi
+  rm -rf "$tmpdir"
+  if (( failed == 1 )); then
     warn "Paketliste des NVIDIA-CUDA-Repositorys (${url}) konnte nicht geladen werden - es wird bei der Auswahl nicht beruecksichtigt."
     return 0
   fi
@@ -370,8 +2028,8 @@ ensure_nvidia_cuda_repo() {
   # unter einem vorhersagbaren Namen in einem allgemein beschreibbaren Pfad liegen.
   tmpdir="$(mktemp -d)" || { warn "Temporaeres Verzeichnis konnte nicht angelegt werden."; return 1; }
   tmpdeb="${tmpdir}/cuda-keyring.deb"
-  if ! curl -fsSL --max-time 60 -o "$tmpdeb" \
-      "${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/cuda-keyring_1.1-1_all.deb"; then
+  if ! fetch_file "cuda-keyring_1.1-1_all.deb" \
+      "${NVIDIA_CUDA_REPO_BASE}/${suite}/x86_64/cuda-keyring_1.1-1_all.deb" "$tmpdeb"; then
     warn "cuda-keyring konnte nicht von ${NVIDIA_CUDA_REPO_BASE} geladen werden."
     rm -rf "$tmpdir"
     return 1
@@ -836,25 +2494,31 @@ plan_cuda_toolkit() {
   return 0
 }
 
+plan_line() {
+  # $1 = ok/warn, $2 = Bezeichnung, $3 = Text. Fuer den Assistenten Teil der Zusammenfassung.
+  UI_FD="" "$1" "${2}: ${3}"
+  ui_event summary "$2" "$3"
+}
+
 print_nvidia_plan() {
   if [[ -n "$DRIVER_PKG" ]]; then
-    ok "Treiber: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
+    plan_line ok "Treiber" "${DRIVER_PKG} (Branch ${DRIVER_BRANCH})"
     if [[ -n "$SIGNED_MODULES_META" ]]; then
-      ok "Kernelmodule: ${SIGNED_MODULES_META} (vorgebaut, Canonical-signiert, Secure-Boot-tauglich; kein DKMS)"
+      plan_line ok "Kernelmodule" "${SIGNED_MODULES_META} (vorgebaut, Canonical-signiert, Secure-Boot-tauglich; kein DKMS)"
     elif secureboot_enabled; then
-      warn "Kernelmodule: keine vorgebauten signierten Module fuer Kernel ${TARGET_KERNEL} - DKMS-Modul benoetigt MOK-Enrollment (Secure Boot aktiv)"
+      plan_line warn "Kernelmodule" "keine vorgebauten signierten Module fuer Kernel ${TARGET_KERNEL} - DKMS-Modul benoetigt MOK-Enrollment (Secure Boot aktiv)"
     fi
   else
-    warn "Treiber: Installation uebersprungen - ${DRIVER_SKIP_REASON}"
+    plan_line warn "Treiber" "Installation uebersprungen - ${DRIVER_SKIP_REASON}"
   fi
   if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
     if [[ "$CUDA_SOURCE" == "nvidia-repo" ]]; then
-      ok "CUDA-Toolkit: ${CUDA_VERSION} (${CUDA_TOOLKIT_PKG} aus dem NVIDIA-CUDA-Repository) - kompatibel"
+      plan_line ok "CUDA-Toolkit" "${CUDA_VERSION} (${CUDA_TOOLKIT_PKG} aus dem NVIDIA-CUDA-Repository) - kompatibel"
     else
-      ok "CUDA-Toolkit: ${CUDA_VERSION} (nvidia-cuda-toolkit ${CUDA_CAND}) - kompatibel"
+      plan_line ok "CUDA-Toolkit" "${CUDA_VERSION} (nvidia-cuda-toolkit ${CUDA_CAND}) - kompatibel"
     fi
   else
-    warn "CUDA-Toolkit: Installation uebersprungen - ${CUDA_SKIP_REASON}"
+    plan_line warn "CUDA-Toolkit" "Installation uebersprungen - ${CUDA_SKIP_REASON}"
   fi
 }
 
@@ -886,15 +2550,20 @@ if [[ $OPT_DRY_RUN -eq 1 ]]; then
   info "Dry-Run: es werden keine Systemaenderungen vorgenommen."
   if [[ $NVIDIA_PRESENT -eq 1 ]]; then
     if command -v apt-get >/dev/null 2>&1; then
+      ui_task lists
       info "Paketlisten werden fuer die Ermittlung aktualisiert ..."
       apt_update || warn "apt-get update fehlgeschlagen - verwende vorhandene Paketlisten."
     fi
+    ui_task gpu
     plan_nvidia_driver
+    ui_task cuda
     plan_cuda_toolkit
     printf '\n'
     print_nvidia_plan
   else
+    for task in lists gpu cuda; do ui_skip "$task"; done
     info "Keine NVIDIA-Grafikkarte erkannt - nichts zu planen."
+    ui_event summary "Ergebnis" "Keine NVIDIA-Grafikkarte erkannt - nichts zu planen."
   fi
   info "Dry-Run beendet - keine Aenderungen vorgenommen."
   exit 0
@@ -904,22 +2573,29 @@ fi
 # 1. Systemaktualisierung
 # ---------------------------------------------------------------------------
 step "Systemaktualisierung"
+ui_task lists
 info "Paketlisten werden aktualisiert ..."
 apt_update
+ui_task upgrade
 info "Vollstaendiges System-Upgrade wird ausgefuehrt (full-upgrade) ..."
 apt_upgrade
 ok "Systempakete sind aktuell."
 if command -v snap >/dev/null 2>&1; then
+  ui_task snap
   info "Snap-Pakete werden aktualisiert (best effort) ..."
   best_effort "Snap-Refresh" timeout 300 snap refresh
+else
+  ui_skip snap
 fi
-best_effort "Autoremove" apt-get -y -o DPkg::Lock::Timeout=600 autoremove
+ui_task cleanup
+best_effort "Autoremove" run_apt install -y -o DPkg::Lock::Timeout=600 autoremove
 ok "Systemaktualisierung abgeschlossen."
 
 # ---------------------------------------------------------------------------
 # 2. Treiberinstallation
 # ---------------------------------------------------------------------------
 step "Treiberinstallation"
+ui_task base
 info "Basiswerkzeuge und Firmware-Pakete werden installiert ..."
 PKGS=(linux-firmware fwupd nvtop pciutils dmidecode smartmontools curl ca-certificates)
 if apt-cache show ubuntu-drivers-common >/dev/null 2>&1; then
@@ -932,9 +2608,11 @@ apt_install "${PKGS[@]}"
 ok "Pakete installiert: ${PKGS[*]}"
 
 if [[ $NVIDIA_PRESENT -eq 1 ]]; then
+  ui_task gpu
   plan_nvidia_driver
 
   if [[ -n "$DRIVER_PKG" ]]; then
+    ui_task driver
     if [[ -n "$SIGNED_MODULES_META" ]]; then
       info "NVIDIA-Treiber wird mit vorgebauten, signierten Kernelmodulen installiert: ${DRIVER_PKG} + ${SIGNED_MODULES_META} ..."
       # Beide in einem apt-Aufruf: das Metapaket stellt nvidia-dkms-<Branch> bereit,
@@ -954,7 +2632,7 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
       if [[ "$(dpkg-query -W -f='${Status}' "$DKMS_PKG" 2>/dev/null || true)" == "install ok installed" ]]; then
         # DKMS-Module liegen in updates/dkms und verdecken die signierten Module
         info "DKMS-Paket ${DKMS_PKG} wird entfernt, damit die vorgebauten signierten Module aktiv werden ..."
-        apt-get "${APT_OPTS[@]}" remove "$DKMS_PKG"
+        apt_remove "$DKMS_PKG"
       fi
       ok "NVIDIA-Treiber installiert: ${DRIVER_PKG} (Branch ${DRIVER_BRANCH}, Kernelmodule ${SIGNED_MODULES_META})"
     else
@@ -964,8 +2642,10 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
     fi
   else
     warn "NVIDIA-Treiberinstallation uebersprungen (${DRIVER_SKIP_REASON})."
+    ui_skip driver
   fi
 
+  ui_task cuda
   plan_cuda_toolkit
   if [[ $CUDA_TOOLKIT_OK -eq 1 ]]; then
     if [[ "$CUDA_SOURCE" == "nvidia-repo" ]]; then
@@ -982,8 +2662,8 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
           UBUNTU_OLD_VER="${UBUNTU_OLD_STATUS##* }"
           if ! ver_ge "$UBUNTU_OLD_VER" "$CUDA_VERSION"; then
             info "Aelteres Ubuntu-CUDA-Toolkit (${UBUNTU_OLD_VER}) wird entfernt ..."
-            best_effort "Entfernen von nvidia-cuda-toolkit" apt-get "${APT_OPTS[@]}" remove nvidia-cuda-toolkit
-            best_effort "Aufraeumen alter CUDA-Pakete" apt-get "${APT_OPTS[@]}" autoremove
+            best_effort "Entfernen von nvidia-cuda-toolkit" apt_remove nvidia-cuda-toolkit
+            best_effort "Aufraeumen alter CUDA-Pakete" apt_autoremove
           fi
         fi
         CUDA_INSTALLED="$(detect_installed_cuda_version || true)"
@@ -1000,7 +2680,9 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
     fi
   else
     warn "CUDA-Toolkit wird nicht installiert: ${CUDA_SKIP_REASON}."
+    ui_skip cuda
   fi
+  ui_task gpucheck
 
   # Abfrageform nutzen: ein blosses "nvidia-smi" kann trotz funktionierendem Treiber
   # mit Exit-Code 14 enden (z. B. "WARNING: infoROM is corrupted"), die Query liefert 0.
@@ -1011,6 +2693,7 @@ if [[ $NVIDIA_PRESENT -eq 1 ]]; then
     REBOOT_RECOMMENDED=1
   fi
 else
+  for task in gpu driver cuda gpucheck; do ui_skip "$task"; done
   info "Intel-Grafik nutzt den Kernel-Treiber i915 (Firmware in linux-firmware) - keine proprietaere Installation notwendig."
 fi
 info "GPU-Monitor: $(nvtop --version 2>/dev/null | head -n1 || echo 'nvtop installiert')"
@@ -1022,17 +2705,21 @@ ok "Treiberinstallation abgeschlossen."
 step "Firmwareaktualisierung"
 info "Firmware-Paketstand: linux-firmware $(dpkg-query -W -f='${Version}' linux-firmware 2>/dev/null || echo unbekannt)"
 if [[ $OPT_SKIP_FIRMWARE -eq 1 ]]; then
+  for task in fwmeta fwscan fwupdate; do ui_skip "$task"; done
   info "Firmwareaktualisierung ueber fwupd/LVFS wurde per --skip-firmware uebersprungen."
 else
   if command -v fwupdmgr >/dev/null 2>&1; then
+    ui_task fwmeta
     info "LVFS-Metadaten werden aktualisiert (fwupdmgr refresh) ..."
-    if ! timeout 180 fwupdmgr refresh --force --assume-yes; then
+    if ! run_fwupdmgr 180 refresh --force --assume-yes; then
       warn "fwupdmgr refresh nicht erfolgreich (z. B. kein LVFS-Zugriff) - vorhandene Metadaten werden verwendet."
     fi
+    ui_task fwscan
     info "Verfuegbare Geraete-Firmware-Updates werden ermittelt ..."
-    timeout 180 fwupdmgr get-updates --assume-yes || true
+    run_fwupdmgr 180 get-updates --assume-yes || true
+    ui_task fwupdate
     info "Geraete-Firmware-Updates werden installiert (fwupdmgr update) ..."
-    if timeout 900 fwupdmgr update --assume-yes --no-reboot-check; then
+    if run_fwupdmgr 900 update --assume-yes --no-reboot-check; then
       ok "Firmwareaktualisierung ueber fwupd abgeschlossen."
     else
       warn "fwupdmgr update nicht erfolgreich oder keine aktualisierbaren Geraete vorhanden - wird uebersprungen."
@@ -1042,6 +2729,7 @@ else
     fi
   else
     warn "fwupdmgr nicht gefunden - Geraete-Firmwareaktualisierung uebersprungen."
+    for task in fwmeta fwscan fwupdate; do ui_skip "$task"; done
   fi
 fi
 ok "Firmwareaktualisierung abgeschlossen."
@@ -1050,6 +2738,7 @@ ok "Firmwareaktualisierung abgeschlossen."
 # 4. Infokasten vor dem Login
 # ---------------------------------------------------------------------------
 step "Infokasten vor dem Login installieren"
+ui_task dashboard
 install -d -m 0755 "$(dirname "$DASHBOARD_BIN")"
 info "Dashboard-Skript wird installiert: ${DASHBOARD_BIN}"
 cat > "$DASHBOARD_BIN" <<'PRELOGIN_DASHBOARD_EOF'
@@ -3126,6 +4815,7 @@ install_getty_dropin() {
   fi
 }
 
+ui_task units
 info "systemd-Unit wird installiert: ${DASHBOARD_UNIT}"
 install_dashboard_unit
 
@@ -3382,6 +5072,7 @@ else
   warn "prelogin-dashboard.service ist nicht aktiv - bitte 'systemctl status prelogin-dashboard.service' pruefen."
 fi
 
+ui_task kcheck
 info "Kernel-Check wird ausgefuehrt ..."
 if systemctl start sysinfo-kernel-check.service; then
   KC_INFO="$(python3 -c 'import json; s=json.load(open("/var/lib/sysinfo/kernel-check.json")); print(s.get("newest","?"), "(neuer Kernel verfuegbar)" if s.get("newer") else "(aktuell)")' 2>/dev/null || true)"
@@ -3396,39 +5087,56 @@ fi
 # ---------------------------------------------------------------------------
 # Zusammenfassung
 # ---------------------------------------------------------------------------
+summary() {
+  printf '  %-17s %s\n' "${1}:" "$2"
+  ui_event summary "$1" "$2"
+}
+
+reboot_now() {
+  info "Neustart wird ausgefuehrt (--reboot) ..."
+  # Mit Assistent startet dieser neu: erst nach einer Wartezeit, die sich anhalten laesst
+  if [[ -z "$UI_FD" ]]; then
+    sync
+    systemctl reboot
+  fi
+}
+
 printf '\n%s========================================================================%s\n' "$C_CYAN" "$C_RESET"
 ok "Alle Schritte abgeschlossen."
-printf '  Kernel (laufend): %s\n' "$(uname -r)"
-printf '  Neuester Kernel:  %s\n' "$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n1 | sed 's#^.*/vmlinuz-##' || echo unbekannt)"
+summary "Kernel (laufend)" "$(uname -r)"
+summary "Neuester Kernel" "$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -n1 | sed 's#^.*/vmlinuz-##' || echo unbekannt)"
 if [[ $NVIDIA_PRESENT -eq 1 ]]; then
   GPU_GEN_SUM="$(for a in "${GPU_ARCHES[@]}"; do arch_label "$a"; done | awk '!seen[$0]++' | paste -sd/ -)"
-  printf '  GPU-Generation:   %s\n' "${GPU_GEN_SUM:-unbekannt}"
-  printf '  NVIDIA-Treiber:   %s\n' "${DRIVER_PKG:-nicht installiert (${DRIVER_SKIP_REASON})}"
-  printf '  Treiber aktiv:    %s\n' "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || echo 'wird nach Neustart aktiv')"
+  summary "GPU-Generation" "${GPU_GEN_SUM:-unbekannt}"
+  summary "NVIDIA-Treiber" "${DRIVER_PKG:-nicht installiert (${DRIVER_SKIP_REASON})}"
+  # Ohne geladenen Treiber schreibt nvidia-smi seine Fehlermeldung nach stdout
+  if DRIVER_ACTIVE="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"; then
+    summary "Treiber aktiv" "${DRIVER_ACTIVE%%$'\n'*}"
+  else
+    summary "Treiber aktiv" "wird nach Neustart aktiv"
+  fi
 fi
 CUDA_SUM="$(detect_installed_cuda_version || true)"
-printf '  CUDA-Toolkit:     %s\n' "${CUDA_SUM:-nicht installiert}"
-printf '  Dashboard:        %s\n' "$(systemctl is-active prelogin-dashboard.service 2>/dev/null || true)"
-printf '  Kernel-Check:     %s (taeglich 01:00)\n' "$(systemctl is-active sysinfo-kernel-check.timer 2>/dev/null || true)"
+summary "CUDA-Toolkit" "${CUDA_SUM:-nicht installiert}"
+summary "Dashboard" "$(systemctl is-active prelogin-dashboard.service 2>/dev/null || true)"
+summary "Kernel-Check" "$(systemctl is-active sysinfo-kernel-check.timer 2>/dev/null || true) (taeglich 01:00)"
 printf '  Logdatei:         %s\n' "$LOG_FILE"
 if [[ -f /var/run/reboot-required ]]; then
   REBOOT_RECOMMENDED=1
   info "System meldet: Neustart erforderlich (/var/run/reboot-required)."
 fi
+ui_event reboot "$REBOOT_RECOMMENDED"
 if [[ $REBOOT_RECOMMENDED -eq 1 ]]; then
-  warn "Neustart empfohlen/erforderlich, damit Kernel, Treiber und Firmware aktiv werden."
+  # Der Assistent weist selbst auf den Neustart hin und bietet ihn an
+  UI_FD="" warn "Neustart empfohlen/erforderlich, damit Kernel, Treiber und Firmware aktiv werden."
   if [[ $OPT_REBOOT -eq 1 ]]; then
-    info "Neustart wird ausgefuehrt (--reboot) ..."
-    sync
-    systemctl reboot
+    reboot_now
   else
     info "Neustart ausfuehren mit: sudo reboot   (oder Skript erneut mit --reboot starten)"
   fi
 else
   info "Kein Neustart erforderlich."
   if [[ $OPT_REBOOT -eq 1 ]]; then
-    info "Neustart wird ausgefuehrt (--reboot) ..."
-    sync
-    systemctl reboot
+    reboot_now
   fi
 fi
