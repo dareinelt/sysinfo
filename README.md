@@ -191,6 +191,18 @@ Das Worst-Case-Beispiel zeigt die maximale gleichzeitige Auslastung des Kastens:
 
 ![Infokasten im Worst-Case: zwei 32-Kern-CPUs und vier NVIDIA RTX A5000 (Mock-Daten)](docs/screenshot-worst-case.png)
 
+### Unter Last: Benchmark auf 2× Tesla P100
+
+Echte Aufnahmen des Infokastens auf `tty1` während eines LLM-Benchmarks (Qwen4-35B-A3B, UD-Q4_K_XL auf der q4e-Engine mit 2× NVIDIA Tesla P100 16 GB, Intel Xeon E5-2697 v4, 128 GiB RAM) – einmal mit auf 125 W begrenzter Leistungsaufnahme je Karte, einmal mit offenem Limit (250 W je Karte). Beide Karten laufen dabei durchgehend bei rund 100 % Auslastung:
+
+![Infokasten auf tty1 unter Last: Qwen4-35B-A3B-Benchmark auf 2× Tesla P100, Leistungslimit 125 W je Karte](docs/screenshot-benchmark-125w.png)
+
+*125 W je Karte: GPU 0/1 bei 100 %/97 % Auslastung, 127/121 W, 35/37 °C, CPU-Paket 42 °C.*
+
+![Infokasten auf tty1 unter Last: Qwen4-35B-A3B-Benchmark auf 2× Tesla P100, offenes Leistungslimit 250 W je Karte](docs/screenshot-benchmark-250w.png)
+
+*Offenes Limit (250 W je Karte): GPU 0/1 bei 100 %/100 % Auslastung, 209/195 W, 47/47 °C, CPU-Paket 44 °C.*
+
 ### Deaktivieren / Entfernen
 
 ```bash
